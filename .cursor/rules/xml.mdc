@@ -1,0 +1,132 @@
+---
+description: nim_duilib XML 布局与资源编写规则
+globs: bin/resources/**/*.xml
+alwaysApply: true
+---
+
+# nim_duilib XML 规则
+
+## 适用范围
+
+- 适用于 `bin/resources/**/*.xml` 下的窗口、页面、主题和布局资源。
+- 修改 XML 时只处理当前需求涉及的布局区域，不顺手重排无关节点。
+- 写法必须遵守 nim_duilib / duilib XML 语义，不按 HTML、CSS、Web 组件习惯臆造节点或属性。
+
+## 强制要求
+
+1. 所有 `<Box>`、`<VBox>` 和 `<HBox>` 前必须有一行简单注释。
+   - 注释说明这个容器承载的界面区域或布局目的。
+   - 注释写在容器开始标签的上一行。
+   - 注释一定要简单明了，不写冗长解释。
+   - 不写无意义注释，例如“Box 容器”“VBox 容器”“HBox 布局”。
+   - 同一 XML 中多个结构类似、用于列表或展示项、只是内容不同的 `Box` / `VBox` / `HBox`，不需要逐个写注释。
+   - 重复展示项只在分组容器、行容器或列表容器前写注释；单个展示项前不要机械重复注释。
+
+2. 从 `Box` / `VBox` / `HBox` 抽出来的 `<Class>` 前必须有一行简单注释。
+   - 注释说明这个 Class 对应的容器用途或布局目的。
+   - 注释写在 Class 定义的上一行。
+   - 不写无意义注释，例如“Box 样式”“VBox 样式”“HBox Class”。
+
+3. 同一 XML 中多个结构类似、用于列表或展示项、只是内容不同的 `Box` / `VBox` / `HBox`，重复样式必须抽成独立 `<Class>`。
+   - 同类容器出现 2 次及以上，且重复属性包含尺寸、间距、对齐、背景、边框中的任意两类时，必须抽成当前 XML 顶部的局部 `Class`。
+   - 尺寸、间距、背景、边框、对齐等公共属性放到 `<Class>` 中。
+   - 节点上只保留 `class`、`name`、文本、图片、状态等内容差异和业务绑定属性。
+
+4. 每个布局 XML 的头部必须加入布局专用 Class。
+   - 放在 `<Window>` 或根布局节点之后、主体布局之前。
+   - 固定注释为“布局专用”。
+   - 固定内容如下：
+
+```xml
+<!-- 布局专用 -->
+<Class name="test" border_size="1" border_color="#2F6BFF"/>
+```
+
+5. 使用合法的 duilib 节点名与属性。
+   - 容器优先使用 `Box`、`VBox`、`HBox`、`TabBox`、`ScrollBox`、`ListBox` 等项目已有节点。
+   - 控件优先使用 `Control`、`Label`、`Button`、`CheckBox`、`Option`、`RichEdit` 等项目已有节点。
+   - 不确定属性是否存在时，先查 `docs/Control.md`、`docs/Box.md`、`docs/XmlNode.md`、`docs/Global.md`。
+
+## 布局写法
+
+- 需要横向排列时使用 `<HBox>`，需要纵向排列时使用 `<VBox>`，自由定位或单纯包裹时使用 `<Box>`。
+- 固定尺寸界面要明确画布尺寸，例如 `width="800" height="600"`；可拉伸区域使用 `width="stretch"` / `height="stretch"`。
+- 间距优先用 `margin`、`padding`、`child_margin_x`、`child_margin_y` 表达，不用空白文本或无意义节点撑布局。
+- 占位弹性空间使用 `<Control mouse_enabled="false"/>` 或明确尺寸的 `<Control>`。
+- 样式可复用时优先提取为 `<Class>`，避免在多个节点重复堆叠同一组属性。
+- 颜色、字体优先复用 `global.xml` 中已有 `ThemeColor`、`Font`、`Class`。
+
+## 居中写法
+
+- 控件在父容器内居中时，使用 `halign="center"` / `valign="center"`。
+- 文字在控件内部居中时，使用 `text_align="hcenter,vcenter"`；只需要垂直居中时使用 `text_align="vcenter"`。
+- 图片在控件内部居中时，在图片复合属性中使用 `halign='center' valign='center'`，例如 `normal_image="file='public/button/window-close.svg' width='24' height='24' halign='center' valign='center'"`。
+- 右侧按钮这类靠边但自身垂直居中的场景，外层控件使用 `halign="right" valign="center"`，图片内部继续使用 `halign='center' valign='center'`。
+- 禁止使用 `child_align` 表达居中。
+
+## 属性写法
+
+- `class` 属性放在控件属性靠前位置，便于人工识别样式来源。
+- 控件需要被 C++ 查找或事件绑定时必须写 `name`，同一窗口内保持唯一。
+- 图片复合属性内部使用单引号，避免 XML 双引号冲突：
+
+```xml
+bkimage="file='public/icon.svg' width='16' height='16' valign='center'"
+```
+
+- XML 属性值里需要内嵌引号时，使用单引号或项目支持的花括号写法，不直接嵌套双引号。
+- `border_size` 可用单值或四边值；`border_round` 使用 `x,y` 格式。
+- `normal_text_color`、`bkcolor`、`border_color` 等颜色优先用项目颜色别名；直接颜色值使用 `#RRGGBB` 或 `#AARRGGBB`。
+- `Font size` 必须使用偶数字号，例如 `12`、`14`、`16`、`18`；控件引用 `font="..."` 时优先使用偶数字号的既有 `Font id`，禁止新增或引用奇数字号字体。
+
+## 禁止项
+
+- 禁止使用未知节点、未知属性或 Web/CSS 风格属性。
+- 禁止把 `Button` 当作容器嵌套子控件；需要图标加文字时使用 `bkimage`、`text_padding` 等 duilib 写法。
+- 禁止为满足注释要求写空泛注释。
+- 禁止无需求地大范围格式化、重排或重命名已有 XML。
+
+## 重复展示项示例
+
+同一组图标加文案的展示项，只保留分组和行级注释，重复容器样式抽到局部 `Class`：
+
+```xml
+<!-- 特性项 -->
+<Class name="main_feature_box_item" height="stretch" valign="center"/>
+<!-- 带间距特性项 -->
+<Class name="main_feature_box_item_offset" height="stretch" valign="center" margin="12,0,0,0"/>
+
+<!-- 特性卖点 -->
+<VBox name="box_feature_list" width="stretch" height="auto">
+    <!-- 第一行特性 -->
+    <HBox name="box_feature_row_top" height="30" margin="20,10,0,10" valign="center">
+        <HBox class="main_feature_box_item" name="box_feature_permanent">
+            <Control class="main_feature_icon" bkimage="file='public/list/1.png' width='26' height='26' valign='center'"/>
+            <Label class="main_feature_label_caption" text="永久畅玩"/>
+        </HBox>
+        <HBox class="main_feature_box_item_offset" name="box_feature_fix_black_screen">
+            <Control class="main_feature_icon" bkimage="file='public/list/2.png' width='26' height='26' valign='center'"/>
+            <Label class="main_feature_label_caption" text="解决黑屏"/>
+        </HBox>
+    </HBox>
+</VBox>
+```
+
+## 合规示例
+
+```xml
+<Window size="800,600" caption="0,0,0,36">
+    <!-- 布局专用 -->
+    <Class name="test" border_size="1" border_color="#2F6BFF"/>
+
+    <!-- 固定画布：真实界面固定 800x600 -->
+    <VBox name="fixed_canvas" width="800" height="600" bkcolor="bg_window_main">
+        <!-- 顶部标题栏：左侧标题，右侧窗口按钮 -->
+        <HBox name="window_title_bar" width="stretch" height="36" bkcolor="bg_titlebar">
+            <Label text="窗口标题" valign="center" margin="10,0,0,0"/>
+            <Control mouse_enabled="false"/>
+            <Button class="btn_wnd_close_11" name="btn_window_close" width="40" height="stretch"/>
+        </HBox>
+    </VBox>
+</Window>
+```

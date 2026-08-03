@@ -1,0 +1,14 @@
+---
+alwaysApply: true
+---
+不要使用child_align属性
+
+不要在图片复合属性中使用 stretch='true'，例如 bkimage、normal_image、hot_image、pushed_image、disabled_image、selected_normal_image、selected_disabled_image；nim_duilib 的 ImageAttribute 不支持 stretch，会触发 unknown attribute 断言。需要图片拉伸、九宫格或平铺时，使用 docs/Global.md 中支持的 width、height、corner、dest、adaptive_dest_rect、xtiled、ytiled 等属性。
+
+使用 class 的 XML 节点必须把 class 放在第一个属性，禁止写成 width、height、name 等属性在前、class 在后；否则 WindowBuilder 会触发 class 顺序断言。
+
+禁止引用未定义的 Class。调试用 class="test" 时，当前 XML 顶部必须保留 `<Class name="test" border_size="1" border_color="#2F6BFF"/>`，不能注释掉。
+
+默认给窗口加上 以下属性
+<?xml version="1.0" encoding="UTF-8"?>
+ layered_window="true"  size_box="0,0,0,0" caption="0,0,0,36" shadow_type="default" shadow_attached="false" alpha="255"

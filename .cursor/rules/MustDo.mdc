@@ -1,0 +1,5 @@
+---
+alwaysApply: true
+---
+
+class必须作为第一个属性

@@ -1,0 +1,68 @@
+---
+description: nim_duilib XML 控件 name 命名规则
+globs: bin/resources/**/*.xml
+alwaysApply: true
+---
+
+# nim_duilib 控件 name 命名规则
+
+## 基本原则
+
+- 未来需要 C++ 查找、绑定事件、切换显示、读写状态的控件，必须配置 `name`。
+- 只用于纯展示、纯占位、纯装饰且不会被 C++ 处理的控件，可以不配置 `name`。
+- 同一个 XML 窗口内的 `name` 必须唯一。
+- `name` 使用小写蛇形命名：`类型_业务含义`。
+- 不使用拼音、缩写过度、临时名，例如 `btn1`、`box_tmp`、`aaa`。
+
+## 固定窗口按钮命名
+
+- 最小化按钮统一命名：`btn_window_min`
+- 关闭按钮统一命名：`btn_window_close`
+- 最大化按钮统一命名：`btn_window_max`
+- 还原按钮统一命名：`btn_window_restore`
+
+## 常用前缀
+
+- `btn_`：按钮，例如 `btn_install`、`btn_copy_url`
+- `lbl_`：文本显示，例如 `lbl_title`、`lbl_status`
+- `chk_`：复选框，例如 `chk_agree_protocol`
+- `opt_`：单选项，例如 `opt_pay_wechat`
+- `edit_`：输入框，例如 `edit_user_name`
+- `combo_`：下拉框，例如 `combo_version`
+- `list_`：列表，例如 `list_versions`
+- `tree_`：树控件，例如 `tree_files`
+- `tab_`：分页容器，例如 `tab_main`
+- `box_`：普通区域容器，例如 `box_content`
+- `area_`：会被整体显示、隐藏或切换的页面区域，例如 `area_pay`、`area_success`
+- `img_`：图片或图标控件，例如 `img_logo`
+- `progress_`：进度控件，例如 `progress_install`
+
+## 命名方式
+
+- 优先表达业务含义，不表达布局细节。
+  - 推荐：`area_success`、`btn_open_url`
+  - 避免：`vbox_left`、`hbox_bottom_btn`
+- C++ 需要区分多个同类控件时，使用清晰业务后缀。
+  - 推荐：`btn_pay_confirm`、`btn_pay_cancel`
+  - 避免：`btn_confirm1`、`btn_confirm2`
+- 页面级区域使用 `area_`，普通装饰或包裹容器使用 `box_`。
+- 窗口控制按钮必须使用固定命名，不按页面业务另起名字。
+
+## 示例
+
+```xml
+<!-- 顶部标题栏：左侧标题，右侧窗口按钮 -->
+<HBox name="box_window_title_bar" width="stretch" height="36">
+    <Label name="lbl_window_title" text="安装向导"/>
+    <Control mouse_enabled="false"/>
+    <Button class="btn_wnd_min_11" name="btn_window_min"/>
+    <Button class="btn_wnd_close_11" name="btn_window_close"/>
+</HBox>
+
+<!-- 支付成功区域：付款完成后的下载与客服入口 -->
+<VBox name="area_success" visible="false">
+    <Label name="lbl_download_url" text="暂无地址"/>
+    <Button name="btn_copy_url" text="复制网址"/>
+    <Button name="btn_open_url" text="打开网址"/>
+</VBox>
+```

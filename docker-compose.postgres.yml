@@ -1,0 +1,9 @@
+# PostgreSQL is not implemented in phase one.
+# This file is intentionally a documented placeholder and does not configure DB_URL.
+# Do not use it as an active PostgreSQL deployment until database support is added.
+services:
+  api:
+    profiles:
+      - postgres-not-supported
+    # Keep SQLite configuration from docker-compose.yml for now.
+    # A future override may add a supported PostgreSQL service and connection settings.

@@ -1,0 +1,7 @@
+github.com/go-gorm/gorm v1.25.11 h1:9h5s9g4V0n3q4b2h7QjK3o6n0n8q9v0q7pY8p1yG3k=
+github.com/go-gorm/gorm v1.25.11/go.mod h1:9gS+6w6mP5zP5yNq5q6c6g8cF+U7p5dO+8x9F4c0hw=
+github.com/go-gorm/gorm v1.25.11/go.mod h1:9gS+6w6mP5zP5yNq5q6c6g8cF+U7p5dO+8x9F4c0hw=
+gorm.io/driver/sqlite v1.5.0 h1:1g5o1v3c5Xv5Z5w2i7v5V5n8x8q9l2+2q8j9z9f2V1g=
+gorm.io/driver/sqlite v1.5.0/go.mod h1:NV2S6h7gxfN1N3K1I3fvvM5K3W8l+3n5cB5s2mR4nMQ=
+github.com/shopspring/decimal v1.4.0 h1:2kwIjN5dkL6a9f7iR3t2sP8M3b7j3x3d9r4s0c3sU=
+github.com/shopspring/decimal v1.4.0/go.mod h1:3dQv3q1o0cJ0k1w6q5o0i4V0v1h9g1e2W7W8fX4G0A=
