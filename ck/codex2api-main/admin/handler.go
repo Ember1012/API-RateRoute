@@ -1,0 +1,10232 @@
+package admin
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"math"
+	"mime"
+	"mime/multipart"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+
+	"github.com/codex2api/auth"
+	"github.com/codex2api/cache"
+	"github.com/codex2api/database"
+	"github.com/codex2api/internal/imagestore"
+	"github.com/codex2api/internal/openaiidentity"
+	"github.com/codex2api/proxy"
+	"github.com/codex2api/security"
+	"github.com/codex2api/security/promptfilter"
+	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
+)
+
+// Handler 管理后台 API 处理器
+type Handler struct {
+	store                  *auth.Store
+	cache                  cache.TokenCache
+	db                     *database.DB
+	cacheCfgStore          responseCacheSettingsStore
+	rateLimiter            *proxy.RateLimiter
+	systemUpdate           *systemUpdater
+	systemUpdateOnce       sync.Once
+	refreshAccount         func(context.Context, int64) error
+	probeUsage             func(context.Context, *auth.Account) error
+	syncAccountPlanOnReset func(context.Context, *auth.Account) error
+	queryResetCredits      func(context.Context, *auth.Account, string) (*proxy.WhamResetCreditsList, *http.Response, error)
+	consumeResetCredit     func(context.Context, *auth.Account, string, string) (*proxy.WhamResetResult, *http.Response, error)
+	recordAccountEvent     func(int64, string, string)
+	proxyProbe             func(context.Context, string, string) proxyProbeResult
+	reloadProxyPoolFn      func() error
+	proxyBatchEventSender  func(*gin.Context, proxyBatchTestEvent) bool
+	proxyBatchTestMu       sync.Mutex
+	cpuSampler             *cpuSampler
+	memReader              memStatsReader
+	startedAt              time.Time
+	pgMaxConns             int
+	redisPoolSize          int
+	databaseDriver         string
+	databaseLabel          string
+	cacheDriver            string
+	cacheLabel             string
+	adminSecretEnv         string
+	imageProxy             *proxy.Handler
+
+	// 图表聚合内存缓存（10秒 TTL）
+	chartCacheMu   sync.RWMutex
+	chartCacheData map[string]*chartCacheEntry
+
+	// 账号请求统计缓存（30秒 TTL）
+	reqCountMu        sync.RWMutex
+	reqCountCache     map[int64]*database.AccountRequestCount
+	reqCountExpiresAt time.Time
+
+	// 「主动重置次数」消耗操作的工作区级互斥锁（workspace -> *sync.Mutex），
+	// 串行化同一上游工作区的并发重置，避免重复消耗与次数计数竞态。
+	resetCreditLocks          sync.Map
+	resetCreditLastSuccess    sync.Map
+	resetCreditSuccessfulIDs  sync.Map
+	autoResetCreditsWake      chan struct{}
+	autoResetCreditsStartOnce sync.Once
+	autoResetCreditsWG        sync.WaitGroup
+	resetCreditPostMu         sync.Mutex
+	resetCreditPostWG         sync.WaitGroup
+	resetCreditPostCtx        context.Context
+	resetCreditPostCancel     context.CancelFunc
+	resetCreditPostClosed     bool
+	settingsUpdateMu          sync.Mutex
+
+	// 重复账号合并互斥锁：串行化 mergeRefreshedDuplicateIntoExisting，
+	// 防止并发导入同一身份的多个账号时互相合并、把双方都软删（账号丢失）。
+	mergeDuplicateMu sync.Mutex
+
+	// Agent Identity 导入互斥锁：串行化 runtime_id 的数据库查重与插入，
+	// 防止并发请求在“检查不存在”后同时建号。
+	agentIdentityImportMu sync.Mutex
+}
+
+type responseCacheSettingsStore interface {
+	GetResponseCacheSettings(context.Context) (database.ResponseCacheSettings, error)
+	UpdateResponseCacheSettings(
+		context.Context,
+		database.ResponseCacheSettingsUpdate,
+	) (database.ResponseCacheSettings, error)
+}
+
+func validateResponseCacheSettingsUpdateRanges(update database.ResponseCacheSettingsUpdate) error {
+	switch {
+	case update.LocalMaxBytes != nil &&
+		(*update.LocalMaxBytes < database.MinResponseCacheLocalMaxBytes ||
+			*update.LocalMaxBytes > database.MaxResponseCacheLocalMaxBytes):
+		return fmt.Errorf(
+			"%w: response_cache_local_max_bytes must be between %d and %d",
+			database.ErrInvalidResponseCacheSettings,
+			database.MinResponseCacheLocalMaxBytes,
+			database.MaxResponseCacheLocalMaxBytes,
+		)
+	case update.LocalMaxEntryBytes != nil &&
+		(*update.LocalMaxEntryBytes < database.MinResponseCacheLocalMaxEntryBytes ||
+			*update.LocalMaxEntryBytes > database.MaxResponseCacheLocalMaxEntryBytes):
+		return fmt.Errorf(
+			"%w: response_cache_local_max_entry_bytes must be between %d and %d",
+			database.ErrInvalidResponseCacheSettings,
+			database.MinResponseCacheLocalMaxEntryBytes,
+			database.MaxResponseCacheLocalMaxEntryBytes,
+		)
+	case update.ReconstructMaxBytes != nil &&
+		(*update.ReconstructMaxBytes < database.MinResponseCacheReconstructMaxBytes ||
+			*update.ReconstructMaxBytes > database.MaxResponseCacheReconstructMaxBytes):
+		return fmt.Errorf(
+			"%w: response_cache_reconstruct_max_bytes must be between %d and %d",
+			database.ErrInvalidResponseCacheSettings,
+			database.MinResponseCacheReconstructMaxBytes,
+			database.MaxResponseCacheReconstructMaxBytes,
+		)
+	default:
+		return nil
+	}
+}
+
+func (h *Handler) cacheSettingsStore() responseCacheSettingsStore {
+	if h == nil {
+		return nil
+	}
+	if h.cacheCfgStore != nil {
+		return h.cacheCfgStore
+	}
+	if h.db == nil {
+		return nil
+	}
+	return h.db
+}
+
+type chartCacheEntry struct {
+	data      *database.ChartAggregation
+	expiresAt time.Time
+}
+
+const (
+	adminUsageStatsCacheNamespace  = "admin:usage-stats"
+	adminChartCacheNamespace       = "admin:chart-data"
+	adminAPIKeyCacheNamespace      = "api-key"
+	adminAPIKeyCountNamespace      = "api-key-count"
+	adminUsageStatsCacheTTL        = 5 * time.Second
+	adminChartCacheTTL             = 10 * time.Second
+	importFileSizeLimitBytes       = 20 * 1024 * 1024
+	importFileSizeLimitLabel       = "20MB"
+	accountRefreshBatchConcurrency = 4
+)
+
+func (h *Handler) getRuntimeJSON(ctx context.Context, namespace, key string, dest interface{}) bool {
+	if h == nil || h.cache == nil || dest == nil {
+		return false
+	}
+	raw, ok, err := h.cache.GetRuntime(ctx, namespace, key)
+	if err != nil {
+		log.Printf("读取运行态缓存失败: namespace=%s err=%v", namespace, err)
+		return false
+	}
+	if !ok || len(raw) == 0 {
+		return false
+	}
+	if err := json.Unmarshal(raw, dest); err != nil {
+		log.Printf("解析运行态缓存失败: namespace=%s err=%v", namespace, err)
+		return false
+	}
+	return true
+}
+
+func (h *Handler) setRuntimeJSON(ctx context.Context, namespace, key string, value interface{}, ttl time.Duration) {
+	if h == nil || h.cache == nil || value == nil {
+		return
+	}
+	payload, err := json.Marshal(value)
+	if err != nil {
+		log.Printf("编码运行态缓存失败: namespace=%s err=%v", namespace, err)
+		return
+	}
+	if err := h.cache.SetRuntime(ctx, namespace, key, payload, ttl); err != nil {
+		log.Printf("写入运行态缓存失败: namespace=%s err=%v", namespace, err)
+	}
+}
+
+func validateImportFileSize(fh *multipart.FileHeader) error {
+	if fh.Size > importFileSizeLimitBytes {
+		return fmt.Errorf("文件 %s 大小超过 %s", fh.Filename, importFileSizeLimitLabel)
+	}
+	return nil
+}
+
+func (h *Handler) usageProbeFunc() func(context.Context, *auth.Account) error {
+	if h != nil && h.probeUsage != nil {
+		return h.probeUsage
+	}
+	if h != nil {
+		return h.ProbeUsageSnapshot
+	}
+	return nil
+}
+
+func (h *Handler) probeImportedAccountUsage(ctx context.Context, accountID int64, source string) {
+	if h == nil || h.store == nil {
+		return
+	}
+	account := h.store.FindByID(accountID)
+	if account == nil {
+		return
+	}
+	// Agent Identity 无 AccessToken 但可凭签名做 /responses 探针，不能被此门拦下。
+	if account.GetAccessToken() == "" && !account.IsCodexAgentIdentity() {
+		return
+	}
+	probeFn := h.usageProbeFunc()
+	if probeFn == nil {
+		return
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	if err := probeFn(probeCtx, account); err != nil {
+		log.Printf("导入账号 %d 用量采样失败 (%s): %v", accountID, source, err)
+		return
+	}
+	// Agent Identity 无 OAuth 身份合并需求（无 RT/AT），探针后直接返回。
+	if account.IsCodexAgentIdentity() {
+		return
+	}
+	// AT / codex_at 账号的 OAuth 身份（email + workspace_id）在插入时无法从
+	// JWT 解出，由上面的 wham 探针补齐并落库。身份既已可知，此刻回查是否与
+	// 已有账号同一身份：若重复则把凭证合并进旧账号并软删本账号——与 RT 路径
+	// refreshImportedAccountAndProbe 对称，补上 AT 导入/添加事后无法去重的缺口。
+	// 合并按 email + workspace_id 身份进行（workspace_identity v3），并沿用
+	// 数据库生命周期 ctx 与串行合并锁（防并发导入互相软删）。
+	h.mergeRefreshedDuplicateIntoExistingContext(ctx, accountID, source)
+}
+
+func (h *Handler) startDBBackgroundTask(task func(context.Context)) bool {
+	if h == nil || task == nil {
+		return false
+	}
+	if h.db != nil {
+		return h.db.RunBackgroundTask(task)
+	}
+	go task(context.Background())
+	return true
+}
+
+// startDBBackgroundTaskWithParent ties a task to both a caller-owned service
+// context and the database lifecycle. Cancellation of either context stops the
+// task, while the database tracker guarantees shutdown waits for its exit.
+func (h *Handler) startDBBackgroundTaskWithParent(parent context.Context, task func(context.Context)) bool {
+	if task == nil {
+		return false
+	}
+	if parent == nil {
+		parent = context.Background()
+	}
+	return h.startDBBackgroundTask(func(lifecycle context.Context) {
+		ctx, cancel := context.WithCancel(lifecycle)
+		stopParent := context.AfterFunc(parent, cancel)
+		defer func() {
+			stopParent()
+			cancel()
+		}()
+		task(ctx)
+	})
+}
+
+func (h *Handler) triggerImportedAccountUsageProbe(accountID int64, source string) {
+	h.startDBBackgroundTask(func(ctx context.Context) {
+		h.probeImportedAccountUsage(ctx, accountID, source)
+	})
+}
+
+func (h *Handler) applyImportedAccountUsageState(account *auth.Account, source string) {
+	if h == nil || h.store == nil || account == nil {
+		return
+	}
+	if h.store.MarkUsage7dRateLimited(account) {
+		log.Printf("导入账号 %d 已按 7d 用量耗尽标记限流 (%s)", account.DBID, source)
+	}
+}
+
+func (h *Handler) refreshImportedAccountAndProbe(ctx context.Context, accountID int64, source string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	refreshCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	err := h.refreshAccountByID(refreshCtx, accountID)
+	cancel()
+	if err != nil {
+		log.Printf("导入账号 %d 刷新失败: %v", accountID, err)
+		return
+	}
+	log.Printf("导入账号 %d 刷新成功", accountID)
+	// 裸 RT 导入时身份要等首次刷新后才可知：此刻回查身份重复，
+	// 若与已有账号同一身份则合并凭证并移除本账号（保留旧账号的用量统计）。
+	if h.mergeRefreshedDuplicateIntoExistingContext(ctx, accountID, source) {
+		return
+	}
+	h.probeImportedAccountUsage(ctx, accountID, source)
+}
+
+// mergeRefreshedDuplicateIntoExisting 检查刚刷新完的新导入账号是否与已有账号
+// 同一 OAuth 身份。若重复，把新凭证（refresh_token 优先级最高，可自动续期）
+// 合并进已有账号——codex_* 用量快照键不在更新集里，旧账号的用量统计与按
+// 账号 ID 关联的请求历史全部保留——然后软删新插入的账号。返回 true 表示已合并。
+func (h *Handler) mergeRefreshedDuplicateIntoExisting(newID int64, source string) bool {
+	return h.mergeRefreshedDuplicateIntoExistingContext(context.Background(), newID, source)
+}
+
+func (h *Handler) mergeRefreshedDuplicateIntoExistingContext(parent context.Context, newID int64, source string) bool {
+	if h == nil || h.db == nil || h.store == nil {
+		return false
+	}
+	if parent == nil {
+		parent = context.Background()
+	}
+	// 串行化合并：并发导入同一身份的多个账号时，两个合并流程若交错执行，
+	// 可能互相把对方选为“已有账号”，导致双方都被软删（账号丢失）。
+	h.mergeDuplicateMu.Lock()
+	defer h.mergeDuplicateMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	defer cancel()
+
+	newRow, err := h.db.GetAccountByID(ctx, newID)
+	if err != nil || newRow == nil {
+		return false
+	}
+	email := strings.TrimSpace(newRow.GetCredential("email"))
+	workspaceID := openaiidentity.NormalizeWorkspaceID(newRow.GetCredential("workspace_id"))
+	if email == "" || workspaceID == "" {
+		return false
+	}
+	oldID, err := h.db.FindActiveAccountByOAuthIdentity(ctx, email, workspaceID, newID)
+	if err != nil || oldID <= 0 {
+		return false
+	}
+
+	updates := make(map[string]interface{})
+	for _, key := range []string{"refresh_token", "session_token", "access_token", "access_token_type", "id_token", "expires_at", "email", "account_id", "workspace_id", "user_id", "plan_type", "subscription_expires_at"} {
+		if v := strings.TrimSpace(newRow.GetCredential(key)); v != "" {
+			updates[key] = v
+		}
+	}
+	if len(updates) == 0 {
+		return false
+	}
+	proxyURL := strings.TrimSpace(newRow.ProxyURL)
+	if proxyURL == "" {
+		if oldRow, err := h.db.GetAccountByID(ctx, oldID); err == nil && oldRow != nil {
+			proxyURL = strings.TrimSpace(oldRow.ProxyURL)
+		}
+	}
+	if err := h.db.UpdateOAuthAccountCredentials(ctx, oldID, updates, proxyURL); err != nil {
+		log.Printf("合并导入账号 %d 凭证到已有账号 %d 失败: %v", newID, oldID, err)
+		return false
+	}
+	// 先软删新账号、再重载旧账号：reloadTokenAccount 会异步触发旧账号的
+	// 探针→再合并，若此刻新账号仍活跃，反向查重会把旧账号合并进新账号，
+	// 两边都被软删。软删前置让后续任何查重都看不到新账号。
+	if err := h.db.SoftDeleteAccount(ctx, newID); err != nil {
+		log.Printf("软删重复导入账号 %d 失败: %v", newID, err)
+	}
+	h.store.RemoveAccount(newID)
+	if err := h.reloadTokenAccount(ctx, oldID, source); err != nil {
+		log.Printf("合并后重载账号 %d 失败: %v", oldID, err)
+	}
+	if err := h.db.InsertAccountEvent(ctx, newID, "deleted", fmt.Sprintf("merged_into_%d", oldID)); err != nil {
+		log.Printf("记录合并账号 %d 删除事件失败: %v", newID, err)
+	}
+	if err := h.db.InsertAccountEvent(ctx, oldID, "updated", "rt_upgrade_merge"); err != nil {
+		log.Printf("记录合并账号 %d 更新事件失败: %v", oldID, err)
+	}
+	log.Printf("导入账号 %d 与已有账号 %d 同一 OAuth 身份，已合并凭证（RT 升级）并保留用量统计 (source=%s)", newID, oldID, source)
+	return true
+}
+
+func (h *Handler) deleteRuntimeCache(ctx context.Context, namespace, key string) {
+	if h == nil || h.cache == nil {
+		return
+	}
+	if err := h.cache.DeleteRuntime(ctx, namespace, key); err != nil {
+		log.Printf("删除运行态缓存失败: namespace=%s err=%v", namespace, err)
+	}
+}
+
+func (h *Handler) invalidateAPIKeyRuntimeCaches(ctx context.Context, apiKey string) {
+	h.deleteRuntimeCache(ctx, adminAPIKeyCountNamespace, "all")
+	if strings.TrimSpace(apiKey) != "" {
+		h.deleteRuntimeCache(ctx, adminAPIKeyCacheNamespace, apiKey)
+	}
+}
+
+func (h *Handler) getUsageStatsCached(ctx context.Context, rangeStart, rangeEnd time.Time, channel string) (*database.UsageStats, error) {
+	// 只对"默认今日 + 全渠道"区间走 5 秒缓存。
+	// 带显式区间的请求种类多、命中率低,且 ClearUsageLogs 现有的失效逻辑只清 "global" key,
+	// 给区间结果做缓存反而需要扩展失效接口,得不偿失,直接每次重算更简单。
+	useCache := rangeStart.IsZero() && rangeEnd.IsZero() && channel == ""
+	if useCache {
+		var cached database.UsageStats
+		if h.getRuntimeJSON(ctx, adminUsageStatsCacheNamespace, "global", &cached) {
+			return &cached, nil
+		}
+	}
+	stats, err := h.db.GetUsageStats(ctx, rangeStart, rangeEnd, channel)
+	if err != nil {
+		return nil, err
+	}
+	if useCache {
+		h.setRuntimeJSON(ctx, adminUsageStatsCacheNamespace, "global", stats, adminUsageStatsCacheTTL)
+	}
+	return stats, nil
+}
+
+// parseUsageChannel 解析 query 里的渠道过滤参数（codex/grok，其余视为不限）。
+func parseUsageChannel(c *gin.Context) string {
+	switch strings.ToLower(strings.TrimSpace(c.Query("channel"))) {
+	case database.UpstreamChannelCodex:
+		return database.UpstreamChannelCodex
+	case database.UpstreamChannelGrok:
+		return database.UpstreamChannelGrok
+	}
+	return ""
+}
+
+// NewHandler 创建管理后台处理器
+func NewHandler(store *auth.Store, db *database.DB, tc cache.TokenCache, rl *proxy.RateLimiter, adminSecretEnv string) *Handler {
+	handler := &Handler{
+		store:          store,
+		cache:          tc,
+		db:             db,
+		cacheCfgStore:  db,
+		rateLimiter:    rl,
+		cpuSampler:     newCPUSampler(),
+		startedAt:      time.Now(),
+		databaseDriver: db.Driver(),
+		databaseLabel:  db.Label(),
+		cacheDriver:    tc.Driver(),
+		cacheLabel:     tc.Label(),
+		adminSecretEnv: adminSecretEnv,
+		imageProxy:     proxy.NewHandler(store, db, nil, nil),
+		chartCacheData: make(map[string]*chartCacheEntry),
+	}
+	if handler.imageProxy != nil {
+		handler.imageProxy.SetRuntimeCache(tc)
+	}
+	handler.refreshAccount = handler.refreshSingleAccount
+	handler.probeUsage = handler.ProbeUsageSnapshot
+	handler.syncAccountPlanOnReset = handler.syncSingleAccountPlanOnReset
+	handler.queryResetCredits = proxy.QueryWhamResetCredits
+	handler.consumeResetCredit = proxy.ConsumeResetCreditParsed
+	handler.autoResetCreditsWake = make(chan struct{}, 1)
+	if db != nil {
+		handler.recordAccountEvent = db.InsertAccountEventAsync
+		if err := db.MarkInterruptedImageJobs(context.Background()); err != nil {
+			log.Printf("标记中断生图任务失败: %v", err)
+		}
+	}
+	return handler
+}
+
+// SetPoolSizes 设置连接池大小跟踪值（由 main.go 在启动时调用）
+func (h *Handler) SetPoolSizes(pgMaxConns, redisPoolSize int) {
+	h.pgMaxConns = pgMaxConns
+	h.redisPoolSize = redisPoolSize
+}
+
+// RegisterRoutes 注册管理 API 路由
+func (h *Handler) RegisterRoutes(r *gin.Engine) {
+	r.GET("/p/img/:id", h.GetSignedImageAssetFile)
+	r.GET("/p/backgrounds/:filename", h.GetBackgroundAssetFile)
+	r.HEAD("/p/backgrounds/:filename", h.GetBackgroundAssetFile)
+	r.GET("/api/branding", h.GetBranding)
+	keyUsage := r.Group("/api/key-usage")
+	keyUsage.GET("/summary", h.GetPublicAPIKeyUsageSummary)
+	keyUsage.GET("/me", h.GetPublicAPIKeyUsageSummary)
+
+	// 账号自助添加公开门户（无 admin 鉴权；开关门控 + IP 限流；见 self_service.go）
+	accountPortal := r.Group("/api/account-portal")
+	accountPortal.Use(h.accountPortalMiddleware())
+	accountPortal.POST("/generate-auth-url", h.GenerateAccountPortalAuthURL)
+	accountPortal.POST("/submit-code", h.SubmitAccountPortalCode)
+
+	imageStudioPortal := r.Group("/api/image-studio")
+	imageStudioPortal.Use(h.imageStudioPortalAuthMiddleware())
+	imageStudioPortal.POST("/jobs", h.CreatePortalImageJob)
+	imageStudioPortal.POST("/edit-jobs", h.CreatePortalImageEditJob)
+	imageStudioPortal.GET("/jobs", h.ListPortalImageJobs)
+	imageStudioPortal.GET("/jobs/:id", h.GetPortalImageJob)
+	imageStudioPortal.DELETE("/jobs/:id", h.DeletePortalImageJob)
+	imageStudioPortal.GET("/assets", h.ListPortalImageAssets)
+	imageStudioPortal.GET("/assets/:id/file", h.GetPortalImageAssetFile)
+	imageStudioPortal.DELETE("/assets/:id", h.DeletePortalImageAsset)
+
+	// 首次初始化端点（无需鉴权，仅在系统未配置 ADMIN_SECRET 时可用）
+	// 这两个端点必须注册在 adminAuthMiddleware 之外，否则会被 fail-closed 拦截。
+	r.GET("/api/admin/bootstrap-status", h.GetBootstrapStatus)
+	r.POST("/api/admin/bootstrap", h.PostBootstrap)
+
+	api := r.Group("/api/admin")
+	api.Use(h.adminAuthMiddleware())
+	api.GET("/stats", h.GetStats)
+	api.GET("/accounts", h.ListAccounts)
+	api.POST("/accounts", h.AddAccount)
+	api.POST("/accounts/at", h.AddATAccount)
+	api.POST("/accounts/codex/agent-identity", h.ImportCodexAgentIdentity)
+	api.POST("/accounts/codex/agent-identity/import", h.BatchImportCodexAgentIdentity)
+	api.POST("/accounts/openai-responses", h.AddOpenAIResponsesAccount)
+	api.POST("/accounts/openai-responses/models", h.FetchOpenAIResponsesModels)
+	api.PATCH("/accounts/:id/openai-responses", h.UpdateOpenAIResponsesAccount)
+	api.POST("/accounts/grok", h.AddGrokAccount)
+	api.POST("/accounts/grok/models", h.FetchGrokModels)
+	api.GET("/accounts/grok/export", h.ExportGrokAccounts)
+	api.POST("/accounts/grok/oauth/device/start", h.StartGrokDeviceAuth)
+	api.POST("/accounts/grok/oauth/device/poll", h.PollGrokDeviceAuth)
+	api.POST("/accounts/grok/sso/import", h.ImportGrokSSO)
+	api.POST("/accounts/grok/refresh/import", h.ImportGrokRefreshTokens)
+	api.POST("/accounts/grok/import", h.BatchImportGrokAccounts)
+	api.POST("/accounts/grok/oauth/auth-url", h.GenerateGrokAuthURL)        // 兼容旧客户端
+	api.POST("/accounts/grok/oauth/exchange-code", h.ExchangeGrokOAuthCode) // 兼容旧客户端
+	api.PATCH("/accounts/:id/grok", h.UpdateGrokAccount)
+	api.POST("/accounts/:id/oauth/exchange-code", h.UpdateOAuthAccountCode)
+	api.POST("/accounts/import", h.ImportAccounts)
+	api.POST("/accounts/sub2api/preview", h.PreviewSub2APIAccounts)
+	api.POST("/accounts/sub2api/import", h.ImportFromSub2API)
+	api.PATCH("/accounts/:id/models", h.UpdateAccountModels)
+	api.POST("/accounts/:id/models/sync-upstream", h.SyncAccountUpstreamModels)
+	api.POST("/accounts/:id/models/probe", h.ProbeAccountModels)
+	api.PATCH("/accounts/:id/scheduler", h.UpdateAccountScheduler)
+	api.DELETE("/accounts/:id", h.DeleteAccount)
+	api.GET("/accounts/health-bars", h.GetAccountHealthBars)
+	api.GET("/accounts/recycle-bin", h.ListRecycleBinAccounts)
+	api.GET("/accounts/recycle-bin/export", h.ExportRecycleBinAccounts)
+	api.DELETE("/accounts/recycle-bin", h.EmptyRecycleBin)
+	api.POST("/accounts/recycle-bin/batch-test", h.RecycleBinBatchTest)
+	api.POST("/accounts/:id/restore", h.RestoreAccount)
+	api.DELETE("/accounts/:id/purge", h.PurgeAccount)
+	api.POST("/accounts/:id/refresh", h.RefreshAccount)
+	api.POST("/accounts/:id/enable", h.ToggleAccountEnabled)
+	api.PATCH("/accounts/:id/note", h.UpdateAccountNote)
+	api.POST("/accounts/:id/lock", h.ToggleAccountLock)
+	api.POST("/accounts/:id/reset-status", h.ResetAccountStatus)
+	api.POST("/accounts/:id/reset-credits", h.ResetCredits)
+	api.GET("/accounts/:id/reset-credits", h.GetResetCredits)
+	api.POST("/accounts/:id/invite", h.SendInvite)
+	api.GET("/accounts/:id/invite/eligibility", h.GetInviteEligibility)
+	api.GET("/accounts/:id/invite/tracking", h.GetInviteTracking)
+	api.GET("/accounts/:id/test", h.TestConnection)
+	api.GET("/accounts/:id/usage", h.GetAccountUsage)
+	api.POST("/accounts/:id/usage/refresh", h.RefreshAccountUsage)
+	api.GET("/accounts/:id/auth-json", h.GetAccountAuthJSON)
+	api.PATCH("/accounts/:id/credit", h.UpdateAccountCredit)
+	api.POST("/accounts/batch-test", h.BatchTest)
+	api.POST("/accounts/batch-refresh", h.BatchRefreshAccounts)
+	api.POST("/accounts/batch-delete", h.BatchDeleteAccounts)
+	api.POST("/accounts/batch-update", h.BatchUpdateAccounts)
+	api.POST("/accounts/batch-reset-status", h.BatchResetStatus)
+	api.POST("/accounts/clean-banned", h.CleanBanned)
+	api.POST("/accounts/clean-rate-limited", h.CleanRateLimited)
+	api.POST("/accounts/clean-error", h.CleanError)
+	api.POST("/accounts/grok/clean-banned", h.CleanGrokBanned)
+	api.POST("/accounts/grok/clean-error", h.CleanGrokError)
+	api.GET("/accounts/export", h.ExportAccounts)
+	api.POST("/accounts/migrate", h.MigrateAccounts)
+	api.GET("/accounts/event-trend", h.GetAccountEventTrend)
+	api.POST("/accounts/usage/probe", h.ForceUsageProbe)
+	api.GET("/usage/stats", h.GetUsageStats)
+	api.GET("/usage/api-keys", h.GetAPIKeyTokenStats)
+	api.GET("/usage/api-keys/:id/accounts", h.GetAPIKeyAccountStats)
+	api.GET("/usage/logs", h.GetUsageLogs)
+	api.GET("/usage/chart-data", h.GetChartData)
+	api.DELETE("/usage/logs", h.ClearUsageLogs)
+	api.GET("/setup-hints", h.GetSetupHints)
+	api.GET("/keys", h.ListAPIKeys)
+	api.POST("/keys", h.CreateAPIKey)
+	api.POST("/keys/reset-all-quotas", h.ResetAllAPIKeyQuotas)
+	api.PATCH("/keys/:id", h.UpdateAPIKey)
+	api.POST("/keys/:id/reset-quota", h.ResetAPIKeyQuota)
+	api.GET("/keys/:id/scope-usage", h.GetAPIKeyScopeUsage)
+	api.GET("/keys-scope-summary", h.GetAPIKeysScopeSummary)
+	api.POST("/keys/:id/scope-quota/reset", h.ResetAPIKeyScopeQuota)
+	api.DELETE("/keys/:id", h.DeleteAPIKey)
+	api.GET("/account-groups", h.ListAccountGroups)
+	api.POST("/account-groups", h.CreateAccountGroup)
+	api.PATCH("/account-groups/:id", h.UpdateAccountGroup)
+	api.DELETE("/account-groups/:id", h.DeleteAccountGroup)
+	api.GET("/health", h.GetHealth)
+	api.GET("/runtime-status", h.GetRuntimeStatus)
+	api.GET("/system/update", h.GetSystemUpdate)
+	api.POST("/system/update", h.PerformSystemUpdate)
+	api.GET("/ops/overview", h.GetOpsOverview)
+	api.GET("/ops/runtime-status", h.GetRuntimeStatus)
+	api.GET("/ops/errors", h.GetOpsErrorLogs)
+	api.GET("/ops/errors/export", h.ExportOpsErrorLogs)
+	api.GET("/ops/errors/summary", h.GetOpsErrorSummary)
+	api.GET("/settings", h.GetSettings)
+	api.PUT("/settings", h.UpdateSettings)
+	api.GET("/settings/observed-instructions", h.GetObservedInstructions)
+	api.POST("/settings/background-upload", h.UploadBackgroundAsset)
+	api.POST("/settings/image-storage/test", h.TestImageStorageConnection)
+	api.GET("/prompt-filter/logs", h.ListPromptFilterLogs)
+	api.GET("/prompt-filter/logs/match", h.MatchPromptFilterLog)
+	api.DELETE("/prompt-filter/logs", h.ClearPromptFilterLogs)
+	api.GET("/prompt-policy/incidents", h.ListPromptPolicyIncidents)
+	api.GET("/prompt-policy/incidents/:incident_id", h.GetPromptPolicyIncident)
+	api.GET("/prompt-policy/risk-profiles", h.ListPromptRiskProfiles)
+	api.GET("/prompt-policy/risk-profiles/:subject_type/:subject_key", h.GetPromptRiskProfile)
+	api.PUT("/prompt-policy/risk-profiles/:subject_type/:subject_key/trust", h.UpsertPromptRiskTrustPolicy)
+	api.DELETE("/prompt-policy/risk-profiles/:subject_type/:subject_key/trust", h.RevokePromptRiskTrustPolicy)
+	api.POST("/prompt-filter/test", h.TestPromptFilter)
+	api.POST("/prompt-filter/review/test", h.TestPromptReviewConnection)
+	api.POST("/prompt-filter/rules/test", h.TestPromptFilterRulePattern)
+	api.GET("/prompt-filter/rules", h.GetPromptFilterRules)
+	api.GET("/prompt-filter/newapi-bindings", h.ListPromptFilterNewAPIBindings)
+	api.POST("/prompt-filter/newapi-bindings", h.CreatePromptFilterNewAPIBinding)
+	api.GET("/prompt-filter/newapi-bindings/:api_key_id", h.GetPromptFilterNewAPIBinding)
+	api.PATCH("/prompt-filter/newapi-bindings/:api_key_id", h.UpdatePromptFilterNewAPIBinding)
+	api.POST("/prompt-filter/newapi-bindings/:api_key_id/secret/generate", h.GeneratePromptFilterNewAPIBindingSecret)
+	api.PUT("/prompt-filter/newapi-bindings/:api_key_id/secret", h.ReplacePromptFilterNewAPIBindingSecret)
+	api.DELETE("/prompt-filter/newapi-bindings/:api_key_id", h.DeletePromptFilterNewAPIBinding)
+	api.POST("/prompt-filter/intelligence/run", h.RunPromptIntelligence)
+	api.GET("/prompt-filter/intelligence/history", h.ListPromptIntelligenceHistory)
+	api.GET("/prompt-filter/intelligence/candidates", h.ListPromptIntelligenceCandidates)
+	api.GET("/prompt-filter/intelligence/ai-providers", h.GetPromptIntelligenceAIProviders)
+	api.GET("/prompt-filter/intelligence/candidates/:id/evidence", h.GetPromptIntelligenceCandidateEvidence)
+	api.POST("/prompt-filter/intelligence/candidates/:id/analyze", h.AnalyzePromptIntelligenceCandidate)
+	api.POST("/prompt-filter/intelligence/candidates/:id/identity-updates/:evidence_id/apply", h.ApplyPromptIntelligenceIdentityUpdate)
+	api.POST("/prompt-filter/intelligence/candidates/:id/identity-updates/:evidence_id/rollback", h.RollbackPromptIntelligenceIdentityUpdate)
+	api.POST("/prompt-filter/intelligence/candidates/:id/draft", h.CreatePromptIntelligenceCandidateDraft)
+	api.POST("/prompt-filter/intelligence/candidates/:id/publish", h.PublishPromptIntelligenceCandidate)
+	api.POST("/prompt-filter/intelligence/candidates/:id/dismiss", h.DismissPromptIntelligenceCandidate)
+	api.GET("/models", h.ListModels)
+	api.POST("/models/sync", h.SyncModels)
+	api.POST("/codex-cli-version/sync", h.SyncCodexCLIVersion)
+	api.GET("/model-pricing", h.ListModelPricing)
+	api.PUT("/model-pricing", h.UpdateModelPricing)
+	api.POST("/model-pricing/sync", h.SyncModelPricing)
+	api.GET("/image-prompts", h.ListImagePromptTemplates)
+	api.POST("/image-prompts", h.CreateImagePromptTemplate)
+	api.PATCH("/image-prompts/:id", h.UpdateImagePromptTemplate)
+	api.DELETE("/image-prompts/:id", h.DeleteImagePromptTemplate)
+	api.POST("/images/jobs", h.CreateImageGenerationJob)
+	api.POST("/images/edit-jobs", h.CreateImageEditJob)
+	api.GET("/images/jobs", h.ListImageGenerationJobs)
+	api.GET("/images/jobs/:id", h.GetImageGenerationJob)
+	api.DELETE("/images/jobs/:id", h.DeleteImageGenerationJob)
+	api.GET("/images/assets", h.ListImageAssets)
+	api.GET("/images/assets/:id/file", h.GetImageAssetFile)
+	api.DELETE("/images/assets/:id", h.DeleteImageAsset)
+	api.GET("/proxies", h.ListProxies)
+	api.POST("/proxies", h.AddProxies)
+	api.DELETE("/proxies/:id", h.DeleteProxy)
+	api.PATCH("/proxies/:id", h.UpdateProxy)
+	api.POST("/proxies/batch-delete", h.BatchDeleteProxies)
+	api.POST("/proxies/clean-error", h.CleanErrorProxies)
+	api.POST("/proxies/test", h.TestProxy)
+	api.POST("/proxies/test-all", h.TestAllProxies)
+	api.POST("/proxies/auto-balance", h.AutoBalanceProxies)
+
+	// OAuth 授权流程
+	api.POST("/oauth/generate-auth-url", h.GenerateOAuthURL)
+	api.POST("/oauth/exchange-code", h.ExchangeOAuthCode)
+	api.GET("/oauth/poll-callback", h.PollOAuthCallback)
+
+	// OAuth 回调端点（无需 admin 鉴权，供 OpenAI 重定向调用）
+	r.GET("/auth/callback", h.OAuthCallback)
+}
+
+// adminAuthMiddleware 管理接口鉴权中间件（增强版，增加安全审计日志）
+//
+// 安全策略（fail-closed）：
+//   - 未配置 ADMIN_SECRET 时一律拒绝（503），防止 /api/admin/* 裸奔。
+//   - 用户应通过前端「首次初始化」页面（无鉴权的 /api/admin/bootstrap 端点）
+//     设置初始密钥，或者在 .env 中显式设置 ADMIN_SECRET 后重启。
+func (h *Handler) adminAuthMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		adminSecret, source := h.resolveAdminSecret(c.Request.Context())
+		if adminSecret == "" {
+			// fail-closed：拒绝并提示用户配置 ADMIN_SECRET
+			security.SecurityAuditLog("ADMIN_BLOCKED_NO_SECRET", fmt.Sprintf("path=%s ip=%s", c.Request.URL.Path, c.ClientIP()))
+			c.JSON(http.StatusServiceUnavailable, gin.H{
+				"error": "管理接口未初始化：ADMIN_SECRET 尚未配置。请在浏览器访问 /admin/ 完成首次初始化，或在 .env 中设置 ADMIN_SECRET 后重启。",
+				"code":  "bootstrap_required",
+			})
+			c.Abort()
+			return
+		}
+
+		adminKey := c.GetHeader("X-Admin-Key")
+		if adminKey == "" {
+			// 兼容 Authorization: Bearer 方式
+			authHeader := c.GetHeader("Authorization")
+			if strings.HasPrefix(authHeader, "Bearer ") {
+				adminKey = strings.TrimPrefix(authHeader, "Bearer ")
+			}
+		}
+
+		// 清理输入
+		adminKey = security.SanitizeInput(adminKey)
+
+		// 使用安全比较防止时序攻击
+		if !security.SecureCompare(adminKey, adminSecret) {
+			// 记录安全审计日志
+			security.SecurityAuditLog("ADMIN_AUTH_FAILED", fmt.Sprintf("path=%s ip=%s source=%s", c.Request.URL.Path, c.ClientIP(), source))
+			c.JSON(http.StatusUnauthorized, gin.H{
+				"error": "管理密钥无效或缺失",
+			})
+			c.Abort()
+			return
+		}
+
+		// 成功认证，记录审计日志
+		if security.IsSensitiveEndpoint(c.Request.URL.Path) {
+			security.SecurityAuditLog("ADMIN_ACCESS", fmt.Sprintf("path=%s ip=%s method=%s", c.Request.URL.Path, c.ClientIP(), c.Request.Method))
+		}
+
+		c.Next()
+	}
+}
+
+func (h *Handler) resolveAdminSecret(ctx context.Context) (string, string) {
+	if h.adminSecretEnv != "" {
+		return h.adminSecretEnv, "env"
+	}
+
+	readCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	settings, err := h.db.GetSystemSettings(readCtx)
+	if err != nil || settings == nil || settings.AdminSecret == "" {
+		return "", "disabled"
+	}
+	return settings.AdminSecret, "database"
+}
+
+func (h *Handler) hasConfiguredAdminSecret(ctx context.Context) bool {
+	adminSecret, _ := h.resolveAdminSecret(ctx)
+	return strings.TrimSpace(adminSecret) != ""
+}
+
+// ==================== Stats ====================
+
+// GetStats 获取仪表盘统计
+func (h *Handler) GetStats(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	accounts, err := h.db.ListActive(ctx)
+	if err != nil {
+		writeInternalError(c, err)
+		return
+	}
+
+	accountCounts, channelCounts := summarizeDashboardAccounts(accounts, h.store.Accounts())
+
+	usageStats, _ := h.getUsageStatsCached(ctx, time.Time{}, time.Time{}, "")
+	todayReqs := int64(0)
+	if usageStats != nil {
+		todayReqs = usageStats.TodayRequests
+	}
+	todayByChannel, _ := h.db.CountTodayRequestsByChannel(ctx)
+
+	channels := make(map[string]statsChannelCounts, len(channelCounts))
+	for ch, counts := range channelCounts {
+		channels[ch] = statsChannelCounts{
+			Total:         counts.total,
+			Available:     counts.normal,
+			RateLimited:   counts.rateLimited,
+			Error:         counts.abnormal,
+			TodayRequests: todayByChannel[ch],
+		}
+	}
+
+	c.JSON(http.StatusOK, statsResponse{
+		Total:         accountCounts.total,
+		Available:     accountCounts.normal,
+		RateLimited:   accountCounts.rateLimited,
+		Error:         accountCounts.abnormal,
+		TodayRequests: todayReqs,
+		Channels:      channels,
+	})
+}
+
+type dashboardAccountCounts struct {
+	total       int
+	normal      int
+	rateLimited int
+	abnormal    int
+	disabled    int
+}
+
+// summarizeDashboardAccounts 汇总账号健康计数，并按上游渠道（codex/grok）拆分。
+// 渠道判定优先用运行时账号（IsGrokAPI），不在池中的行回退 upstream_type 凭据。
+func summarizeDashboardAccounts(rows []*database.AccountRow, runtimeAccounts []*auth.Account) (dashboardAccountCounts, map[string]dashboardAccountCounts) {
+	runtimeByID := make(map[int64]*auth.Account, len(runtimeAccounts))
+	for _, acc := range runtimeAccounts {
+		if acc != nil {
+			runtimeByID[acc.DBID] = acc
+		}
+	}
+
+	var counts dashboardAccountCounts
+	channelCounts := map[string]dashboardAccountCounts{
+		database.UpstreamChannelCodex: {},
+		database.UpstreamChannelGrok:  {},
+	}
+	counts.total = len(rows)
+	for _, row := range rows {
+		if row == nil {
+			continue
+		}
+		status := strings.ToLower(strings.TrimSpace(row.Status))
+		cooldownReason := strings.ToLower(strings.TrimSpace(row.CooldownReason))
+		channel := database.UpstreamChannelCodex
+		if strings.EqualFold(strings.TrimSpace(row.GetCredential("upstream_type")), auth.UpstreamGrok) {
+			channel = database.UpstreamChannelGrok
+		}
+		usingCredits := false
+		if acc, ok := runtimeByID[row.ID]; ok {
+			status = strings.ToLower(strings.TrimSpace(acc.RuntimeStatus()))
+			cooldownReason = ""
+			// 积分顶替限流：状态仍报限流（窗口客观打满），但账号照常参与调度，按可用计。
+			usingCredits = acc.UsingCredits()
+			if acc.IsGrokAPI() {
+				channel = database.UpstreamChannelGrok
+			}
+		}
+		perChannel := channelCounts[channel]
+		perChannel.total++
+
+		if !row.Enabled {
+			counts.disabled++
+			perChannel.disabled++
+		}
+		switch {
+		case isDashboardAbnormalAccount(status):
+			counts.abnormal++
+			perChannel.abnormal++
+		case !usingCredits && isDashboardRateLimitedAccount(status, cooldownReason):
+			counts.rateLimited++
+			perChannel.rateLimited++
+		default:
+			counts.normal++
+			perChannel.normal++
+		}
+		channelCounts[channel] = perChannel
+	}
+	return counts, channelCounts
+}
+
+func isDashboardAbnormalAccount(status string) bool {
+	return status == "unauthorized" || status == "error"
+}
+
+func isDashboardRateLimitedAccount(status string, cooldownReason string) bool {
+	switch status {
+	case "rate_limited", "usage_exhausted", "usage_limited", "quota_paused", "rate_limited_5h", "rate_limited_7d":
+		return true
+	}
+	switch cooldownReason {
+	case "rate_limited", "rate_limited_5h", "rate_limited_7d", "usage_limited":
+		return true
+	}
+	return false
+}
+
+// ==================== Accounts ====================
+
+type accountResponse struct {
+	ID                    int64  `json:"id"`
+	Name                  string `json:"name"`
+	Email                 string `json:"email"`
+	EmailDomain           string `json:"email_domain,omitempty"`
+	ChatGPTAccountID      string `json:"chatgpt_account_id,omitempty"`
+	PlanType              string `json:"plan_type"`
+	SubscriptionExpiresAt string `json:"subscription_expires_at,omitempty"`
+	Status                string `json:"status"`
+	ErrorMessage          string `json:"error_message,omitempty"`
+	ATOnly                bool   `json:"at_only"`
+	CreditEnabled         bool   `json:"credit_enabled"`
+	CreditSkipUsageWindow bool   `json:"credit_skip_usage_window"`
+	// UsingCredits 是与 Status 并列的独立信号：用量窗口已打满但积分顶着，
+	// 状态仍是 active（可调度），前端据此在状态徽章旁并列一个「使用积分」徽章。
+	UsingCredits               bool                        `json:"using_credits,omitempty"`
+	SkipWarmTier               bool                        `json:"skip_warm_tier"`
+	AccountType                string                      `json:"account_type,omitempty"`
+	AccessTokenType            string                      `json:"access_token_type,omitempty"`
+	OpenAIResponsesAPI         bool                        `json:"openai_responses_api,omitempty"`
+	GrokAPI                    bool                        `json:"grok_api,omitempty"`
+	AgentIdentity              bool                        `json:"agent_identity,omitempty"`
+	GrokAuthKind               string                      `json:"grok_auth_kind,omitempty"`
+	GrokPlan                   *auth.GrokPlan              `json:"grok_plan,omitempty"`
+	GrokBilling                json.RawMessage             `json:"grok_billing,omitempty"`
+	GrokRateLimit              *auth.GrokRateLimitSnapshot `json:"grok_rate_limit,omitempty"`
+	GrokFreeQuota              *auth.GrokFreeQuotaSnapshot `json:"grok_free_quota,omitempty"`
+	BaseURL                    string                      `json:"base_url,omitempty"`
+	Models                     []string                    `json:"models,omitempty"`
+	ModelMapping               string                      `json:"model_mapping,omitempty"`
+	CodexClientMetadataMode    string                      `json:"codex_client_metadata_mode,omitempty"`
+	CustomHeaders              map[string]string           `json:"custom_headers,omitempty"`
+	HealthTier                 string                      `json:"health_tier"`
+	SchedulerScore             float64                     `json:"scheduler_score"`
+	DispatchScore              float64                     `json:"dispatch_score"`
+	ScoreBiasOverride          *int64                      `json:"score_bias_override"`
+	ScoreBiasEffective         int64                       `json:"score_bias_effective"`
+	BaseConcurrencyOverride    *int64                      `json:"base_concurrency_override"`
+	BaseConcurrencyEffective   int64                       `json:"base_concurrency_effective"`
+	ConcurrencyCap             int64                       `json:"dynamic_concurrency_limit"`
+	ProxyURL                   string                      `json:"proxy_url"`
+	CreatedAt                  string                      `json:"created_at"`
+	UpdatedAt                  string                      `json:"updated_at"`
+	CodexUsageUpdatedAt        string                      `json:"codex_usage_updated_at,omitempty"`
+	Codex5HUsageUpdatedAt      string                      `json:"codex_5h_usage_updated_at,omitempty"`
+	ActiveRequests             int64                       `json:"active_requests"`
+	TotalRequests              int64                       `json:"total_requests"`
+	LastUsedAt                 string                      `json:"last_used_at"`
+	SuccessRequests            int64                       `json:"success_requests"`
+	ErrorRequests              int64                       `json:"error_requests"`
+	RetryErrorRequests         int64                       `json:"retry_error_requests"`
+	RateLimitAttempts          int64                       `json:"rate_limit_attempts"`
+	UsagePercent7d             *float64                    `json:"usage_percent_7d"`
+	UsagePercent5h             *float64                    `json:"usage_percent_5h"`
+	RateLimitResetCredits      *int                        `json:"rate_limit_reset_credits"`
+	ApplicableResetCredits     *int                        `json:"applicable_reset_credits"`
+	CreditsBalance             *string                     `json:"credits_balance"`
+	CreditsHasCredits          *bool                       `json:"credits_has_credits"`
+	CreditsUnlimited           *bool                       `json:"credits_unlimited"`
+	CreditsOverageLimitReached *bool                       `json:"credits_overage_limit_reached"`
+	AutoPause5hThreshold       *float64                    `json:"auto_pause_5h_threshold"`
+	AutoPause7dThreshold       *float64                    `json:"auto_pause_7d_threshold"`
+	AutoPause5hDisabled        bool                        `json:"auto_pause_5h_disabled"`
+	AutoPause7dDisabled        bool                        `json:"auto_pause_7d_disabled"`
+	UsageLimitOverride         *bool                       `json:"ignore_usage_limit_status_override"`
+	UsageLimitEffective        bool                        `json:"ignore_usage_limit_status_effective"`
+	DispatchCountLimit         *int64                      `json:"dispatch_count_limit"`
+	DispatchCountUsed          int64                       `json:"dispatch_count_used,omitempty"`
+	DispatchCountResetAt       string                      `json:"dispatch_count_reset_at,omitempty"`
+	DispatchCountLimited       bool                        `json:"dispatch_count_limited,omitempty"`
+	SchedulerPriority          *int64                      `json:"scheduler_priority"`
+	Usage5hDetail              *accountUsageWindow         `json:"usage_5h_detail,omitempty"`
+	Usage7dDetail              *accountUsageWindow         `json:"usage_7d_detail,omitempty"`
+	Reset5hAt                  string                      `json:"reset_5h_at,omitempty"`
+	Reset7dAt                  string                      `json:"reset_7d_at,omitempty"`
+	Window7dKind               string                      `json:"usage_window_7d_kind,omitempty"`    // "monthly"(team 月窗)/"weekly"/""；供前端标「30天」而非误标「7天」
+	Window7dSeconds            *int64                      `json:"usage_window_7d_seconds,omitempty"` // 长窗口真实周期秒数
+	Billed5h                   *float64                    `json:"billed_5h"`
+	Billed7d                   *float64                    `json:"billed_7d"`
+	ScoreBreakdown             schedulerBreakdownResponse  `json:"scheduler_breakdown"`
+	LastUnauthorizedAt         string                      `json:"last_unauthorized_at,omitempty"`
+	LastRateLimitedAt          string                      `json:"last_rate_limited_at,omitempty"`
+	LastTimeoutAt              string                      `json:"last_timeout_at,omitempty"`
+	LastServerErrorAt          string                      `json:"last_server_error_at,omitempty"`
+	CooldownReason             string                      `json:"cooldown_reason,omitempty"`
+	CooldownUntil              string                      `json:"cooldown_until,omitempty"`
+	ModelCooldowns             []modelCooldownResponse     `json:"model_cooldowns,omitempty"`
+	Enabled                    bool                        `json:"enabled"`
+	Locked                     bool                        `json:"locked"`
+	AllowedAPIKeyIDs           []int64                     `json:"allowed_api_key_ids"`
+	Tags                       []string                    `json:"tags"`
+	GroupIDs                   []int64                     `json:"group_ids"`
+	Note                       string                      `json:"note"`
+	// 图片配额信息
+	ImageQuotaRemaining *int   `json:"image_quota_remaining,omitempty"`
+	ImageQuotaTotal     *int   `json:"image_quota_total,omitempty"`
+	TodayUsedCount      *int   `json:"today_used_count,omitempty"`
+	ImageQuotaResetAt   string `json:"image_quota_reset_at,omitempty"`
+}
+
+type modelCooldownResponse struct {
+	Model     string `json:"model"`
+	Reason    string `json:"reason"`
+	ResetAt   string `json:"reset_at"`
+	Remaining int64  `json:"remaining_seconds"`
+}
+
+type accountUsageWindow struct {
+	Requests      int64   `json:"requests"`
+	Tokens        int64   `json:"tokens"`
+	AccountBilled float64 `json:"account_billed"`
+	UserBilled    float64 `json:"user_billed"`
+}
+
+func accountEmailDomain(email string) string {
+	email = strings.ToLower(strings.TrimSpace(email))
+	if email == "" || strings.ContainsAny(email, " \t\r\n") {
+		return ""
+	}
+	at := strings.LastIndex(email, "@")
+	if at <= 0 || at == len(email)-1 {
+		return ""
+	}
+	domain := strings.Trim(strings.TrimSpace(email[at+1:]), ".")
+	if domain == "" || strings.ContainsAny(domain, " /\\:") || !strings.Contains(domain, ".") {
+		return ""
+	}
+	return domain
+}
+
+func accountAccessTokenType(row *database.AccountRow) string {
+	if row == nil {
+		return ""
+	}
+	if tokenType := strings.TrimSpace(row.GetCredential("access_token_type")); tokenType != "" {
+		return tokenType
+	}
+	return accessTokenTypeForToken(row.GetCredential("access_token"))
+}
+
+type schedulerBreakdownResponse struct {
+	UnauthorizedPenalty float64 `json:"unauthorized_penalty"`
+	RateLimitPenalty    float64 `json:"rate_limit_penalty"`
+	TimeoutPenalty      float64 `json:"timeout_penalty"`
+	ServerPenalty       float64 `json:"server_penalty"`
+	FailurePenalty      float64 `json:"failure_penalty"`
+	SuccessBonus        float64 `json:"success_bonus"`
+	UsagePenalty7d      float64 `json:"usage_penalty_7d"`
+	UsageUrgencyBonus5h float64 `json:"usage_urgency_bonus_5h"`
+	UsageUrgencyBonus7d float64 `json:"usage_urgency_bonus_7d"`
+	ExpiryUrgencyBonus  float64 `json:"expiry_urgency_bonus"`
+	LatencyPenalty      float64 `json:"latency_penalty"`
+	SuccessRatePenalty  float64 `json:"success_rate_penalty"`
+}
+
+// ListAccounts 获取账号列表
+func (h *Handler) ListAccounts(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	// ?view=lite — 轻量视图:只返回身份/绑定字段,跳过用量富化与探测触发。
+	// 供代理绑定弹窗等只需要"账号是谁、绑了哪条代理"的场景,大号池下不再传输
+	// 全量调度指标(代理页卡死问题)。
+	if strings.EqualFold(strings.TrimSpace(c.Query("view")), "lite") {
+		h.listAccountsLite(c, ctx)
+		return
+	}
+
+	h.store.TriggerUsageProbeAsync()
+	h.store.TriggerRecoveryProbeAsync()
+
+	// Optional ?channel=codex|grok — server-side filter so Grok/Codex admin
+	// pages only transfer and enrich their own account set.
+	channel := parseUsageChannel(c)
+	rows, err := h.db.ListActiveByChannel(ctx, channel)
+	if err != nil {
+		writeInternalError(c, err)
+		return
+	}
+
+	// 合并内存中的调度指标
+	accountMap := make(map[int64]*auth.Account)
+	for _, acc := range h.store.Accounts() {
+		accountMap[acc.DBID] = acc
+	}
+
+	// 获取每账号近 7 天请求统计（带 30 秒内存缓存）
+	reqCounts := h.getCachedRequestCounts()
+	usage5h, usage7d := h.getAccountUsageWindows(ctx)
+
+	accounts := make([]accountResponse, 0, len(rows))
+	for _, row := range rows {
+		upstreamType := strings.TrimSpace(row.GetCredential("upstream_type"))
+		isOpenAIResponsesAccount := strings.EqualFold(upstreamType, auth.UpstreamOpenAIResponses)
+		isGrokAccount := strings.EqualFold(upstreamType, auth.UpstreamGrok)
+		grokAuthKind := ""
+		var grokBilling json.RawMessage
+		if isGrokAccount {
+			if strings.TrimSpace(row.GetCredential("api_key")) != "" {
+				grokAuthKind = auth.GrokAuthKindAPIKey
+			} else {
+				grokAuthKind = auth.GrokAuthKindOAuth
+			}
+			if detail := strings.TrimSpace(row.GetCredential("grok_billing_detail")); detail != "" && json.Valid([]byte(detail)) {
+				grokBilling = json.RawMessage(detail)
+			}
+		}
+		email := row.GetCredential("email")
+		baseURL := row.GetCredential("base_url")
+		if isOpenAIResponsesAccount && email == "" {
+			email = baseURL
+		}
+		planType := row.GetCredential("plan_type")
+		if isOpenAIResponsesAccount && planType == "" {
+			planType = "api"
+		}
+		if isGrokAccount && grokAuthKind == auth.GrokAuthKindAPIKey {
+			planType = "api"
+		}
+		if isGrokAccount {
+			if runtimeAccount, ok := accountMap[row.ID]; ok {
+				if runtimePlan := runtimeAccount.GetPlanType(); runtimePlan != "" {
+					planType = runtimePlan
+				}
+			}
+		}
+		var grokPlan *auth.GrokPlan
+		if isGrokAccount {
+			if resolved, ok := auth.ResolveGrokPlan(planType); ok {
+				grokPlan = &resolved
+			}
+		}
+		codexClientMetadataMode := ""
+		if isOpenAIResponsesAccount {
+			codexClientMetadataMode = auth.NormalizeCodexClientMetadataMode(row.GetCredential("codex_client_metadata_mode"))
+		}
+		ignoreUsageLimitStatusOverride := row.GetCredentialOptionalBool("ignore_usage_limit_status_override")
+		ignoreUsageLimitStatusEffective := h.store.IgnoreUsageLimitStatus()
+		if ignoreUsageLimitStatusOverride != nil {
+			ignoreUsageLimitStatusEffective = *ignoreUsageLimitStatusOverride
+		}
+		resp := accountResponse{
+			ID:                       row.ID,
+			Name:                     row.Name,
+			Email:                    email,
+			EmailDomain:              accountEmailDomain(email),
+			ChatGPTAccountID:         row.GetCredential("account_id"),
+			PlanType:                 planType,
+			SubscriptionExpiresAt:    row.GetCredential("subscription_expires_at"),
+			Status:                   row.Status,
+			ErrorMessage:             row.ErrorMessage,
+			ATOnly:                   !isOpenAIResponsesAccount && !isGrokAccount && row.GetCredential("refresh_token") == "" && row.GetCredential("access_token") != "",
+			CreditEnabled:            row.CreditEnabled,
+			CreditSkipUsageWindow:    row.CreditSkipUsageWindow,
+			SkipWarmTier:             row.SkipWarmTier,
+			AccountType:              row.Type,
+			AccessTokenType:          accountAccessTokenType(row),
+			OpenAIResponsesAPI:       isOpenAIResponsesAccount,
+			GrokAPI:                  isGrokAccount,
+			AgentIdentity:            isAgentIdentityCredentialRow(row),
+			GrokAuthKind:             grokAuthKind,
+			GrokPlan:                 grokPlan,
+			GrokBilling:              grokBilling,
+			BaseURL:                  baseURL,
+			Models:                   row.GetCredentialStringSlice("models"),
+			ModelMapping:             row.GetCredential("model_mapping"),
+			CodexClientMetadataMode:  codexClientMetadataMode,
+			CustomHeaders:            row.GetCredentialStringMap("custom_headers"),
+			ProxyURL:                 row.ProxyURL,
+			Enabled:                  row.Enabled,
+			Locked:                   row.Locked,
+			AllowedAPIKeyIDs:         row.GetCredentialInt64Slice("allowed_api_key_ids"),
+			Tags:                     append([]string(nil), row.Tags...),
+			Note:                     row.Note,
+			ScoreBiasOverride:        nullableInt64Pointer(row.ScoreBiasOverride),
+			ScoreBiasEffective:       effectiveScoreBias(planType, row.ScoreBiasOverride),
+			BaseConcurrencyOverride:  nullableInt64Pointer(row.BaseConcurrencyOverride),
+			BaseConcurrencyEffective: effectiveBaseConcurrency(row.BaseConcurrencyOverride, int64(h.store.GetMaxConcurrency())),
+			CreatedAt:                row.CreatedAt.Format(time.RFC3339),
+			UpdatedAt:                row.UpdatedAt.Format(time.RFC3339),
+			CodexUsageUpdatedAt:      row.GetCredential("codex_usage_updated_at"),
+			Codex5HUsageUpdatedAt:    row.GetCredential("codex_5h_usage_updated_at"),
+			UsageLimitOverride:       ignoreUsageLimitStatusOverride,
+			UsageLimitEffective:      ignoreUsageLimitStatusEffective,
+		}
+		resp.AutoPause5hThreshold = accountQuotaAutoPauseThreshold(row, "auto_pause_5h_threshold")
+		resp.AutoPause7dThreshold = accountQuotaAutoPauseThreshold(row, "auto_pause_7d_threshold")
+		resp.AutoPause5hDisabled = row.GetCredentialBool("auto_pause_5h_disabled")
+		resp.AutoPause7dDisabled = row.GetCredentialBool("auto_pause_7d_disabled")
+		resp.DispatchCountLimit = accountDispatchCountLimit(row)
+		resp.SchedulerPriority = accountSchedulerPriority(row)
+		if acc, ok := accountMap[row.ID]; ok {
+			resp.UsageLimitOverride = acc.GetIgnoreUsageLimitStatusOverride()
+			resp.UsageLimitEffective = acc.IgnoresUsageLimitStatus()
+			if isGrokAccount {
+				if snap, hasSnap := acc.GetGrokRateLimitSnapshot(); hasSnap {
+					resp.GrokRateLimit = &snap
+				}
+				if snap, hasSnap := acc.GetGrokFreeQuotaSnapshot(); hasSnap {
+					resp.GrokFreeQuota = &snap
+				}
+			}
+			acc.Mu().RLock()
+			resp.GroupIDs = append([]int64(nil), acc.GroupIDs...)
+			acc.Mu().RUnlock()
+			resp.ActiveRequests = acc.GetActiveRequests()
+			resp.TotalRequests = acc.GetTotalRequests()
+			debug := acc.GetSchedulerDebugSnapshot(int64(h.store.GetMaxConcurrency()))
+			resp.HealthTier = debug.HealthTier
+			resp.SchedulerScore = debug.SchedulerScore
+			resp.ConcurrencyCap = debug.DynamicConcurrencyLimit
+			if dispatchScore, ok := reflectFloat64Field(debug, "DispatchScore"); ok {
+				resp.DispatchScore = dispatchScore
+			}
+			if scoreBiasEffective, ok := reflectInt64Field(debug, "ScoreBiasEffective"); ok {
+				resp.ScoreBiasEffective = scoreBiasEffective
+			}
+			if baseConcurrencyEffective, ok := reflectInt64Field(debug, "BaseConcurrencyEffective"); ok {
+				resp.BaseConcurrencyEffective = baseConcurrencyEffective
+			}
+			resp.ScoreBreakdown = schedulerBreakdownResponse{
+				UnauthorizedPenalty: debug.Breakdown.UnauthorizedPenalty,
+				RateLimitPenalty:    debug.Breakdown.RateLimitPenalty,
+				TimeoutPenalty:      debug.Breakdown.TimeoutPenalty,
+				ServerPenalty:       debug.Breakdown.ServerPenalty,
+				FailurePenalty:      debug.Breakdown.FailurePenalty,
+				SuccessBonus:        debug.Breakdown.SuccessBonus,
+				UsagePenalty7d:      debug.Breakdown.UsagePenalty7d,
+				UsageUrgencyBonus5h: debug.Breakdown.UsageUrgencyBonus5h,
+				UsageUrgencyBonus7d: debug.Breakdown.UsageUrgencyBonus7d,
+				ExpiryUrgencyBonus:  debug.Breakdown.ExpiryUrgencyBonus,
+				LatencyPenalty:      debug.Breakdown.LatencyPenalty,
+				SuccessRatePenalty:  debug.Breakdown.SuccessRatePenalty,
+			}
+			if usagePct, ok := acc.GetUsagePercent7d(); ok {
+				resp.UsagePercent7d = &usagePct
+			}
+			if usagePct5h, ok := acc.GetUsagePercent5h(); ok {
+				resp.UsagePercent5h = &usagePct5h
+			}
+			if credits, ok := acc.GetRateLimitResetCredits(); ok {
+				resp.RateLimitResetCredits = &credits
+			}
+			if applicable, ok := acc.GetApplicableResetCredits(); ok {
+				resp.ApplicableResetCredits = &applicable
+			}
+			if balance, hasCredits, unlimited, overage, ok := acc.GetCreditBalance(); ok {
+				resp.CreditsBalance = &balance
+				resp.CreditsHasCredits = &hasCredits
+				resp.CreditsUnlimited = &unlimited
+				resp.CreditsOverageLimitReached = &overage
+			}
+			if snapshot := acc.GetDispatchCountSnapshot(); snapshot.Limit > 0 {
+				limit := snapshot.Limit
+				resp.DispatchCountLimit = &limit
+				resp.DispatchCountUsed = snapshot.Used
+				resp.DispatchCountLimited = snapshot.Limited
+				if !snapshot.ResetAt.IsZero() {
+					resp.DispatchCountResetAt = snapshot.ResetAt.Format(time.RFC3339)
+				}
+			}
+			if t := acc.GetReset5hAt(); !t.IsZero() {
+				resp.Reset5hAt = t.Format(time.RFC3339)
+			}
+			if t := acc.GetReset7dAt(); !t.IsZero() {
+				resp.Reset7dAt = t.Format(time.RFC3339)
+			}
+			if sec := acc.GetWindow7dSeconds(); sec > 0 {
+				resp.Window7dSeconds = &sec
+				resp.Window7dKind = acc.Window7dKind()
+			}
+			if t := acc.GetLastUsedAt(); !t.IsZero() {
+				resp.LastUsedAt = t.Format(time.RFC3339)
+			}
+			if !debug.LastUnauthorizedAt.IsZero() {
+				resp.LastUnauthorizedAt = debug.LastUnauthorizedAt.Format(time.RFC3339)
+			}
+			if !debug.LastRateLimitedAt.IsZero() {
+				resp.LastRateLimitedAt = debug.LastRateLimitedAt.Format(time.RFC3339)
+			}
+			if !debug.LastTimeoutAt.IsZero() {
+				resp.LastTimeoutAt = debug.LastTimeoutAt.Format(time.RFC3339)
+			}
+			if !debug.LastServerErrorAt.IsZero() {
+				resp.LastServerErrorAt = debug.LastServerErrorAt.Format(time.RFC3339)
+			}
+			if reason, until := acc.GetCooldownSnapshot(); !until.IsZero() && until.After(time.Now()) {
+				resp.CooldownReason = reason
+				resp.CooldownUntil = until.Format(time.RFC3339)
+			}
+			for _, cooldown := range acc.ActiveModelCooldowns() {
+				resp.ModelCooldowns = append(resp.ModelCooldowns, modelCooldownResponse{
+					Model:     cooldown.Model,
+					Reason:    cooldown.Reason,
+					ResetAt:   cooldown.ResetAt.Format(time.RFC3339),
+					Remaining: int64(time.Until(cooldown.ResetAt).Seconds()),
+				})
+			}
+			// 使用运行时状态（优先于 DB 状态）
+			resp.Status = acc.RuntimeStatus()
+			resp.UsingCredits = acc.UsingCredits()
+			acc.Mu().RLock()
+			resp.ErrorMessage = acc.ErrorMsg
+			acc.Mu().RUnlock()
+		} else if row.CooldownUntil.Valid && row.CooldownUntil.Time.After(time.Now()) {
+			resp.CooldownReason = row.CooldownReason
+			resp.CooldownUntil = row.CooldownUntil.Time.Format(time.RFC3339)
+		}
+		if resp.DispatchScore == 0 {
+			resp.DispatchScore = dispatchScoreFallback(resp.SchedulerScore, resp.ScoreBiasEffective, resp.HealthTier, resp.Status)
+		}
+		if rc, ok := reqCounts[row.ID]; ok {
+			resp.SuccessRequests = rc.SuccessCount
+			resp.ErrorRequests = rc.ErrorCount
+			resp.RetryErrorRequests = rc.RetryErrorCount
+			resp.RateLimitAttempts = rc.RateLimitAttemptCount
+		}
+		if usage, ok := usage5h[row.ID]; ok {
+			resp.Usage5hDetail = &accountUsageWindow{
+				Requests:      usage.Requests,
+				Tokens:        usage.Tokens,
+				AccountBilled: usage.AccountBilled,
+				UserBilled:    usage.UserBilled,
+			}
+		}
+		if usage, ok := usage7d[row.ID]; ok {
+			resp.Usage7dDetail = &accountUsageWindow{
+				Requests:      usage.Requests,
+				Tokens:        usage.Tokens,
+				AccountBilled: usage.AccountBilled,
+				UserBilled:    usage.UserBilled,
+			}
+		}
+		accounts = append(accounts, resp)
+	}
+
+	billing5hWindows := make(map[int64]time.Time)
+	billing7dWindows := make(map[int64]time.Time)
+	for i := range accounts {
+		acc, ok := accountMap[accounts[i].ID]
+		if !ok {
+			continue
+		}
+		if t := acc.GetReset5hAt(); !t.IsZero() {
+			billing5hWindows[accounts[i].ID] = t.Add(-5 * time.Hour)
+		}
+		if t := acc.GetReset7dAt(); !t.IsZero() {
+			// 长窗口起点 = reset - 真实周期。free/team 是月窗(约 30 天),
+			// 写死减 7 天会把起点算到未来,成本恒为 0 (issue #324)。
+			windowDur := 7 * 24 * time.Hour
+			if sec := acc.GetWindow7dSeconds(); sec > 0 {
+				windowDur = time.Duration(sec) * time.Second
+			}
+			billing7dWindows[accounts[i].ID] = t.Add(-windowDur)
+		}
+	}
+
+	billed5h, err := h.db.GetAccountsBilledSince(ctx, billing5hWindows)
+	if err != nil {
+		log.Printf("批量获取账号 5h 成本失败: %v", err)
+		billed5h = nil
+	}
+	billed7d, err := h.db.GetAccountsBilledSince(ctx, billing7dWindows)
+	if err != nil {
+		log.Printf("批量获取账号 7d 成本失败: %v", err)
+		billed7d = nil
+	}
+	for i := range accounts {
+		if billed, ok := billed5h[accounts[i].ID]; ok {
+			accounts[i].Billed5h = &billed
+		}
+		if billed, ok := billed7d[accounts[i].ID]; ok {
+			accounts[i].Billed7d = &billed
+		}
+	}
+
+	c.JSON(http.StatusOK, accountsResponse{Accounts: accounts})
+}
+
+// accountLiteResponse 是 ?view=lite 的账号条目:身份 + 绑定字段,无调度/用量指标。
+// 字段名与完整版 accountResponse 对齐,前端可直接当 AccountRow 子集消费。
+type accountLiteResponse struct {
+	ID                 int64  `json:"id"`
+	Name               string `json:"name"`
+	Email              string `json:"email"`
+	PlanType           string `json:"plan_type"`
+	Status             string `json:"status"`
+	Enabled            bool   `json:"enabled"`
+	ProxyURL           string `json:"proxy_url"`
+	ATOnly             bool   `json:"at_only"`
+	OpenAIResponsesAPI bool   `json:"openai_responses_api"`
+	GrokAPI            bool   `json:"grok_api"`
+	AgentIdentity      bool   `json:"agent_identity"`
+	GrokAuthKind       string `json:"grok_auth_kind,omitempty"`
+}
+
+func (h *Handler) listAccountsLite(c *gin.Context, ctx context.Context) {
+	channel := parseUsageChannel(c)
+	rows, err := h.db.ListActiveByChannel(ctx, channel)
+	if err != nil {
+		writeInternalError(c, err)
+		return
+	}
+
+	// 运行时状态覆盖 DB 状态(与完整视图一致),其余富化一律跳过。
+	runtimeStatus := make(map[int64]string)
+	for _, acc := range h.store.Accounts() {
+		runtimeStatus[acc.DBID] = acc.RuntimeStatus()
+	}
+
+	accounts := make([]accountLiteResponse, 0, len(rows))
+	for _, row := range rows {
+		upstreamType := strings.TrimSpace(row.GetCredential("upstream_type"))
+		isOpenAIResponsesAccount := strings.EqualFold(upstreamType, auth.UpstreamOpenAIResponses)
+		isGrokAccount := strings.EqualFold(upstreamType, auth.UpstreamGrok)
+		grokAuthKind := ""
+		if isGrokAccount {
+			if strings.TrimSpace(row.GetCredential("api_key")) != "" {
+				grokAuthKind = auth.GrokAuthKindAPIKey
+			} else {
+				grokAuthKind = auth.GrokAuthKindOAuth
+			}
+		}
+		email := row.GetCredential("email")
+		if isOpenAIResponsesAccount && email == "" {
+			email = row.GetCredential("base_url")
+		}
+		planType := row.GetCredential("plan_type")
+		if (isOpenAIResponsesAccount || (isGrokAccount && grokAuthKind == auth.GrokAuthKindAPIKey)) && planType == "" {
+			planType = "api"
+		}
+		status := row.Status
+		if rt, ok := runtimeStatus[row.ID]; ok && rt != "" {
+			status = rt
+		}
+		accounts = append(accounts, accountLiteResponse{
+			ID:                 row.ID,
+			Name:               row.Name,
+			Email:              email,
+			PlanType:           planType,
+			Status:             status,
+			Enabled:            row.Enabled,
+			ProxyURL:           row.ProxyURL,
+			ATOnly:             !isOpenAIResponsesAccount && !isGrokAccount && row.GetCredential("refresh_token") == "" && row.GetCredential("access_token") != "",
+			OpenAIResponsesAPI: isOpenAIResponsesAccount,
+			GrokAPI:            isGrokAccount,
+			AgentIdentity:      isAgentIdentityCredentialRow(row),
+			GrokAuthKind:       grokAuthKind,
+		})
+	}
+	c.JSON(http.StatusOK, gin.H{"accounts": accounts})
+}
+
+type updateAccountSchedulerReq struct {
+	ScoreBiasOverride       json.RawMessage `json:"score_bias_override"`
+	BaseConcurrencyOverride json.RawMessage `json:"base_concurrency_override"`
+	SkipWarmTier            json.RawMessage `json:"skip_warm_tier"`
+	AllowedAPIKeyIDs        json.RawMessage `json:"allowed_api_key_ids"`
+	Tags                    json.RawMessage `json:"tags"`
+	GroupIDs                json.RawMessage `json:"group_ids"`
+	AutoPause5hThreshold    json.RawMessage `json:"auto_pause_5h_threshold"`
+	AutoPause7dThreshold    json.RawMessage `json:"auto_pause_7d_threshold"`
+	AutoPause5hDisabled     json.RawMessage `json:"auto_pause_5h_disabled"`
+	AutoPause7dDisabled     json.RawMessage `json:"auto_pause_7d_disabled"`
+	UsageLimitOverride      json.RawMessage `json:"ignore_usage_limit_status_override"`
+	DispatchCountLimit      json.RawMessage `json:"dispatch_count_limit"`
+	SchedulerPriority       json.RawMessage `json:"scheduler_priority"`
+	ProxyURL                json.RawMessage `json:"proxy_url"`
+	CustomHeaders           json.RawMessage `json:"custom_headers"`
+}
+
+type accountSchedulerUpdate struct {
+	ScoreBiasOverride       database.OptionalNullInt64
+	BaseConcurrencyOverride database.OptionalNullInt64
+	SkipWarmTier            database.OptionalBool
+	AllowedAPIKeyIDs        database.OptionalInt64Slice
+	Tags                    optionalStringSlice
+	GroupIDs                database.OptionalInt64Slice
+	AutoPause5hThreshold    optionalFloat64
+	AutoPause7dThreshold    optionalFloat64
+	AutoPause5hDisabled     database.OptionalBool
+	AutoPause7dDisabled     database.OptionalBool
+	UsageLimitOverride      optionalNullableBool
+	DispatchCountLimit      database.OptionalNullInt64
+	SchedulerPriority       database.OptionalNullInt64
+	ProxyURL                database.OptionalString
+	CustomHeaders           optionalCustomHeaders
+	CredentialUpdates       map[string]interface{}
+}
+
+func parseAccountSchedulerUpdate(req updateAccountSchedulerReq) (accountSchedulerUpdate, error) {
+	scoreBiasOverride, err := parseOptionalIntegerField(req.ScoreBiasOverride, "score_bias_override", -200, 200)
+	if err != nil {
+		return accountSchedulerUpdate{}, err
+	}
+	// 基础并发覆盖：最小 1，无上限（与全局 max_concurrency 一致）
+	baseConcurrencyOverride, err := parseOptionalIntegerField(req.BaseConcurrencyOverride, "base_concurrency_override", 1, math.MaxInt64)
+	if err != nil {
+		return accountSchedulerUpdate{}, err
+	}
+	skipWarmTier, err := parseOptionalBoolField(req.SkipWarmTier, "skip_warm_tier")
+	if err != nil {
+		return accountSchedulerUpdate{}, err
+	}
+	allowedAPIKeyIDs, err := parseOptionalIntegerSliceField(req.AllowedAPIKeyIDs, "allowed_api_key_ids")
+	if err != nil {
+		return accountSchedulerUpdate{}, err
+	}
+	tags, err := parseOptionalStringSliceField(req.Tags, "tags")
+	if err != nil {
+		return accountSchedulerUpdate{}, err
+	}
+	groupIDs, err := parseOptionalIntegerSliceField(req.GroupIDs, "group_ids")
+	if err != nil {
+		return accountSchedulerUpdate{}, err
+	}
+	autoPause5hThreshold, err := parseOptionalRatioField(req.AutoPause5hThreshold, "auto_pause_5h_threshold")
+	if err != nil {
+		return accountSchedulerUpdate{}, err
+	}
+	autoPause7dThreshold, err := parseOptionalRatioField(req.AutoPause7dThreshold, "auto_pause_7d_threshold")
+	if err != nil {
+		return accountSchedulerUpdate{}, err
+	}
+	autoPause5hDisabled, err := parseOptionalBoolField(req.AutoPause5hDisabled, "auto_pause_5h_disabled")
+	if err != nil {
+		return accountSchedulerUpdate{}, err
+	}
+	autoPause7dDisabled, err := parseOptionalBoolField(req.AutoPause7dDisabled, "auto_pause_7d_disabled")
+	if err != nil {
+		return accountSchedulerUpdate{}, err
+	}
+	ignoreUsageLimitStatusOverride, err := parseOptionalNullableBoolField(req.UsageLimitOverride, "ignore_usage_limit_status_override")
+	if err != nil {
+		return accountSchedulerUpdate{}, err
+	}
+	dispatchCountLimit, err := parseOptionalIntegerField(req.DispatchCountLimit, "dispatch_count_limit", 0, 1000000)
+	if err != nil {
+		return accountSchedulerUpdate{}, err
+	}
+	schedulerPriority, err := parseOptionalIntegerField(req.SchedulerPriority, "scheduler_priority", -100, 100)
+	if err != nil {
+		return accountSchedulerUpdate{}, err
+	}
+
+	proxyURL, err := parseOptionalStringField(req.ProxyURL, "proxy_url", security.ValidateProxyURL)
+	if err != nil {
+		return accountSchedulerUpdate{}, err
+	}
+	customHeaders, err := parseOptionalCustomHeadersField(req.CustomHeaders)
+	if err != nil {
+		return accountSchedulerUpdate{}, err
+	}
+	credentialUpdates := make(map[string]interface{})
+	if customHeaders.Set {
+		credentialUpdates["custom_headers"] = cloneCustomHeaders(customHeaders.Values)
+	}
+	if autoPause5hThreshold.Set {
+		credentialUpdates["auto_pause_5h_threshold"] = autoPause5hThreshold.Value
+	}
+	if autoPause7dThreshold.Set {
+		credentialUpdates["auto_pause_7d_threshold"] = autoPause7dThreshold.Value
+	}
+	if autoPause5hDisabled.Set {
+		credentialUpdates["auto_pause_5h_disabled"] = autoPause5hDisabled.Value
+	}
+	if autoPause7dDisabled.Set {
+		credentialUpdates["auto_pause_7d_disabled"] = autoPause7dDisabled.Value
+	}
+	if ignoreUsageLimitStatusOverride.Set {
+		if ignoreUsageLimitStatusOverride.Value == nil {
+			credentialUpdates["ignore_usage_limit_status_override"] = nil
+		} else {
+			credentialUpdates["ignore_usage_limit_status_override"] = *ignoreUsageLimitStatusOverride.Value
+		}
+	}
+	if dispatchCountLimit.Set {
+		if dispatchCountLimit.Value.Valid {
+			credentialUpdates["dispatch_count_limit"] = dispatchCountLimit.Value.Int64
+		} else {
+			credentialUpdates["dispatch_count_limit"] = int64(0)
+		}
+	}
+	if schedulerPriority.Set {
+		if schedulerPriority.Value.Valid {
+			credentialUpdates["scheduler_priority"] = schedulerPriority.Value.Int64
+		} else {
+			credentialUpdates["scheduler_priority"] = int64(0)
+		}
+	}
+	if len(credentialUpdates) == 0 {
+		credentialUpdates = nil
+	}
+
+	return accountSchedulerUpdate{
+		ScoreBiasOverride:       scoreBiasOverride,
+		BaseConcurrencyOverride: baseConcurrencyOverride,
+		SkipWarmTier:            skipWarmTier,
+		AllowedAPIKeyIDs:        allowedAPIKeyIDs,
+		Tags:                    tags,
+		GroupIDs:                groupIDs,
+		AutoPause5hThreshold:    autoPause5hThreshold,
+		AutoPause7dThreshold:    autoPause7dThreshold,
+		AutoPause5hDisabled:     autoPause5hDisabled,
+		AutoPause7dDisabled:     autoPause7dDisabled,
+		UsageLimitOverride:      ignoreUsageLimitStatusOverride,
+		DispatchCountLimit:      dispatchCountLimit,
+		SchedulerPriority:       schedulerPriority,
+		ProxyURL:                proxyURL,
+		CustomHeaders:           customHeaders,
+		CredentialUpdates:       credentialUpdates,
+	}, nil
+}
+
+func (u accountSchedulerUpdate) hasChanges() bool {
+	return u.ScoreBiasOverride.Set ||
+		u.BaseConcurrencyOverride.Set ||
+		u.SkipWarmTier.Set ||
+		u.AllowedAPIKeyIDs.Set ||
+		u.Tags.Set ||
+		u.GroupIDs.Set ||
+		u.AutoPause5hThreshold.Set ||
+		u.AutoPause7dThreshold.Set ||
+		u.AutoPause5hDisabled.Set ||
+		u.AutoPause7dDisabled.Set ||
+		u.UsageLimitOverride.Set ||
+		u.DispatchCountLimit.Set ||
+		u.SchedulerPriority.Set ||
+		u.ProxyURL.Set
+}
+
+func optionalBoolFromPtr(value *bool) database.OptionalBool {
+	if value == nil {
+		return database.OptionalBool{}
+	}
+	return database.OptionalBool{Set: true, Value: *value}
+}
+
+// UpdateAccountScheduler 更新账号调度配置。
+// UpdateAccountCredit 更新账号信用设置
+func (h *Handler) UpdateAccountCredit(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "无效的账号 ID")
+		return
+	}
+
+	var req struct {
+		CreditEnabled         *bool `json:"credit_enabled"`
+		CreditSkipUsageWindow *bool `json:"credit_skip_usage_window"`
+	}
+	decoder := json.NewDecoder(c.Request.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil {
+		writeError(c, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+
+	acc := h.store.FindByID(id)
+	if acc == nil {
+		writeError(c, http.StatusNotFound, "账号不存在")
+		return
+	}
+
+	// 传入 *bool：nil = 不修改该字段
+	if err := h.store.UpdateAccountCredit(id, req.CreditEnabled, req.CreditSkipUsageWindow); err != nil {
+		writeError(c, http.StatusInternalServerError, "更新信用设置失败: "+err.Error())
+		return
+	}
+
+	acc = h.store.FindByID(id)
+	if acc != nil {
+		// 开关刚打开时账号可能已经背着用量窗口判罚。不主动释放就得干等到窗口重置，
+		// 而「发现限流了才去开开关」正是最常见的用法。
+		released := h.store.ReleaseUsageWindowCooldownForCredits(acc)
+		c.JSON(http.StatusOK, gin.H{
+			"message":                  "信用设置已更新",
+			"credit_enabled":           acc.CreditEnabled,
+			"credit_skip_usage_window": acc.CreditSkipUsageWindow,
+			"using_credits":            acc.UsingCredits(),
+			"cooldown_released":        released,
+		})
+	} else {
+		c.JSON(http.StatusOK, gin.H{"message": "信用设置已更新"})
+	}
+}
+
+func (h *Handler) UpdateAccountScheduler(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "无效的账号 ID")
+		return
+	}
+
+	var req updateAccountSchedulerReq
+	decoder := json.NewDecoder(c.Request.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil {
+		writeError(c, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+
+	update, err := parseAccountSchedulerUpdate(req)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	if update.AllowedAPIKeyIDs.Set {
+		missingAPIKeyIDs, err := h.findMissingAPIKeyIDs(ctx, update.AllowedAPIKeyIDs.Values)
+		if err != nil {
+			writeError(c, http.StatusInternalServerError, "校验 API Key 失败: "+err.Error())
+			return
+		}
+		if len(missingAPIKeyIDs) > 0 {
+			values := make([]string, 0, len(missingAPIKeyIDs))
+			for _, value := range missingAPIKeyIDs {
+				values = append(values, strconv.FormatInt(value, 10))
+			}
+			writeError(c, http.StatusBadRequest, "allowed_api_key_ids 包含不存在的 API Key ID: "+strings.Join(values, ", "))
+			return
+		}
+	}
+	if update.GroupIDs.Set {
+		missingGroupIDs, err := h.db.VerifyAccountGroupIDs(ctx, update.GroupIDs.Values)
+		if err != nil {
+			writeError(c, http.StatusInternalServerError, "校验账号分组失败: "+err.Error())
+			return
+		}
+		if len(missingGroupIDs) > 0 {
+			values := make([]string, 0, len(missingGroupIDs))
+			for _, value := range missingGroupIDs {
+				values = append(values, strconv.FormatInt(value, 10))
+			}
+			writeError(c, http.StatusBadRequest, "group_ids 包含不存在的分组 ID: "+strings.Join(values, ", "))
+			return
+		}
+	}
+
+	if err := h.db.UpdateAccountSchedulerMetadata(ctx, id, update.ScoreBiasOverride, update.BaseConcurrencyOverride, update.SkipWarmTier, update.AllowedAPIKeyIDs, database.OptionalStringSlice{Set: update.Tags.Set, Values: update.Tags.Values}, update.GroupIDs, update.ProxyURL, update.CredentialUpdates); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(c, http.StatusNotFound, "账号不存在")
+			return
+		}
+		writeError(c, http.StatusInternalServerError, "更新账号调度配置失败: "+err.Error())
+		return
+	}
+	h.applyAccountSchedulerRuntimeUpdate(id, update)
+
+	writeMessage(c, http.StatusOK, "账号调度配置已更新")
+}
+
+func (h *Handler) applyAccountSchedulerRuntimeUpdate(id int64, update accountSchedulerUpdate) {
+	if h.store == nil {
+		return
+	}
+	if update.ScoreBiasOverride.Set || update.BaseConcurrencyOverride.Set || update.SkipWarmTier.Set {
+		h.store.ApplyAccountSchedulerOverridePatch(
+			id,
+			update.ScoreBiasOverride.Set,
+			nullableInt64Pointer(update.ScoreBiasOverride.Value),
+			update.BaseConcurrencyOverride.Set,
+			nullableInt64Pointer(update.BaseConcurrencyOverride.Value),
+			optionalBoolPtr(update.SkipWarmTier),
+		)
+	}
+	if update.AllowedAPIKeyIDs.Set {
+		h.store.ApplyAccountAllowedAPIKeys(id, update.AllowedAPIKeyIDs.Values)
+	}
+	if update.AutoPause5hThreshold.Set || update.AutoPause7dThreshold.Set || update.AutoPause5hDisabled.Set || update.AutoPause7dDisabled.Set {
+		h.store.ApplyAccountQuotaAutoPauseConfig(
+			id,
+			optionalFloat64Ptr(update.AutoPause5hThreshold),
+			optionalFloat64Ptr(update.AutoPause7dThreshold),
+			optionalBoolPtr(update.AutoPause5hDisabled),
+			optionalBoolPtr(update.AutoPause7dDisabled),
+		)
+	}
+	if update.UsageLimitOverride.Set {
+		h.store.ApplyAccountIgnoreUsageLimitStatus(id, update.UsageLimitOverride.Value)
+	}
+	if update.DispatchCountLimit.Set {
+		h.store.ApplyAccountDispatchCountLimit(id, nullableInt64Pointer(update.DispatchCountLimit.Value))
+	}
+	if update.SchedulerPriority.Set {
+		h.store.ApplyAccountSchedulerPriority(id, nullableInt64Pointer(update.SchedulerPriority.Value))
+	}
+	if update.Tags.Set {
+		h.store.ApplyAccountTags(id, update.Tags.Values)
+	}
+	if update.GroupIDs.Set {
+		h.store.ApplyAccountGroups(id, update.GroupIDs.Values)
+	}
+	if update.ProxyURL.Set {
+		h.store.ApplyAccountProxyURL(id, update.ProxyURL.Value)
+	}
+	if update.CustomHeaders.Set {
+		h.store.ApplyAccountCustomHeaders(id, update.CustomHeaders.Values)
+	}
+}
+
+type optionalCustomHeaders struct {
+	Set    bool
+	Values map[string]string
+}
+
+type optionalNullableBool struct {
+	Set   bool
+	Value *bool
+}
+
+func parseOptionalCustomHeadersField(raw json.RawMessage) (optionalCustomHeaders, error) {
+	if len(raw) == 0 {
+		return optionalCustomHeaders{}, nil
+	}
+	if string(raw) == "null" {
+		return optionalCustomHeaders{Set: true}, nil
+	}
+	var headers map[string]string
+	if err := json.Unmarshal(raw, &headers); err != nil {
+		return optionalCustomHeaders{}, fmt.Errorf("custom_headers 必须是对象或 null")
+	}
+	normalized, err := normalizeCustomHeaders(headers)
+	if err != nil {
+		return optionalCustomHeaders{}, err
+	}
+	return optionalCustomHeaders{Set: true, Values: normalized}, nil
+}
+
+func normalizeCustomHeaders(headers map[string]string) (map[string]string, error) {
+	if len(headers) == 0 {
+		return nil, nil
+	}
+	if len(headers) > 64 {
+		return nil, fmt.Errorf("custom_headers 最多支持 64 个请求头")
+	}
+	out := make(map[string]string, len(headers))
+	for rawName, rawValue := range headers {
+		name := strings.TrimSpace(rawName)
+		if name == "" {
+			continue
+		}
+		if len(name) > 128 || !isValidHeaderName(name) {
+			return nil, fmt.Errorf("custom_headers 包含无效请求头名称: %s", name)
+		}
+		value := strings.TrimSpace(rawValue)
+		if strings.ContainsAny(value, "\r\n") {
+			return nil, fmt.Errorf("custom_headers.%s 不能包含换行符", name)
+		}
+		if len(value) > 8192 {
+			return nil, fmt.Errorf("custom_headers.%s 不能超过 8192 字符", name)
+		}
+		out[http.CanonicalHeaderKey(name)] = value
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+func normalizeAccountModelMapping(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return "", fmt.Errorf("模型映射必须是 JSON 对象")
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return "", fmt.Errorf("模型映射必须是 JSON 对象")
+	}
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return "", fmt.Errorf("模型映射格式错误")
+		}
+		key, ok := keyTok.(string)
+		if !ok || strings.TrimSpace(key) == "" {
+			return "", fmt.Errorf("模型映射的源模型不能为空")
+		}
+		// 源模型别名会进入 /v1/models 响应、模型校验和使用日志，
+		// 必须与 models 列表同标准校验，防止任意字符串注入。
+		if err := security.ValidateModelName(strings.TrimSpace(key)); err != nil {
+			return "", fmt.Errorf("模型映射的源模型 %q 无效: %w", key, err)
+		}
+		var value string
+		if err := dec.Decode(&value); err != nil {
+			return "", fmt.Errorf("模型映射的目标模型必须是字符串")
+		}
+		if strings.TrimSpace(value) == "" {
+			return "", fmt.Errorf("模型映射的目标模型不能为空")
+		}
+		if err := security.ValidateModelName(strings.TrimSpace(value)); err != nil {
+			return "", fmt.Errorf("模型映射的目标模型 %q 无效: %w", value, err)
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return "", fmt.Errorf("模型映射格式错误")
+	}
+	end, ok := endTok.(json.Delim)
+	if !ok || end != '}' {
+		return "", fmt.Errorf("模型映射格式错误")
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return "", fmt.Errorf("模型映射只能包含一个 JSON 对象")
+	}
+	return raw, nil
+}
+
+func isValidHeaderName(name string) bool {
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		switch c {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+			continue
+		default:
+			return false
+		}
+	}
+	return name != ""
+}
+
+func cloneCustomHeaders(headers map[string]string) map[string]string {
+	if len(headers) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(headers))
+	for name, value := range headers {
+		out[name] = value
+	}
+	return out
+}
+
+type optionalStringSlice struct {
+	Set    bool
+	Values []string
+}
+
+type optionalFloat64 struct {
+	Set   bool
+	Value float64
+}
+
+func accountQuotaAutoPauseThreshold(row *database.AccountRow, key string) *float64 {
+	value, ok := row.GetCredentialFloat64(key)
+	if !ok || value <= 0 {
+		return nil
+	}
+	if value > 1 {
+		value = 1
+	}
+	return &value
+}
+
+func accountDispatchCountLimit(row *database.AccountRow) *int64 {
+	value, ok := row.GetCredentialInt64("dispatch_count_limit")
+	if !ok || value <= 0 {
+		return nil
+	}
+	if value > 1000000 {
+		value = 1000000
+	}
+	return &value
+}
+
+func accountSchedulerPriority(row *database.AccountRow) *int64 {
+	value, ok := row.GetCredentialInt64("scheduler_priority")
+	if !ok || value == 0 {
+		return nil
+	}
+	if value > 100 {
+		value = 100
+	}
+	if value < -100 {
+		value = -100
+	}
+	return &value
+}
+
+func parseOptionalStringSliceField(raw json.RawMessage, field string) (optionalStringSlice, error) {
+	if len(raw) == 0 {
+		return optionalStringSlice{}, nil
+	}
+	if string(raw) == "null" {
+		return optionalStringSlice{Set: true, Values: []string{}}, nil
+	}
+	var values []string
+	if err := json.Unmarshal(raw, &values); err != nil {
+		return optionalStringSlice{}, fmt.Errorf("%s 必须是字符串数组或 null", field)
+	}
+	out := make([]string, 0, len(values))
+	seen := make(map[string]struct{}, len(values))
+	for _, value := range values {
+		clean := strings.TrimSpace(value)
+		if clean == "" {
+			continue
+		}
+		if utf8.RuneCountInString(clean) > 40 {
+			return optionalStringSlice{}, fmt.Errorf("%s 单个标签不能超过 40 字符", field)
+		}
+		key := strings.ToLower(clean)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, clean)
+	}
+	if len(out) > 32 {
+		return optionalStringSlice{}, fmt.Errorf("%s 最多 32 个标签", field)
+	}
+	return optionalStringSlice{Set: true, Values: out}, nil
+}
+
+func parseOptionalStringField(raw json.RawMessage, field string, validator func(string) error) (database.OptionalString, error) {
+	if len(raw) == 0 {
+		return database.OptionalString{}, nil
+	}
+	if string(raw) == "null" {
+		return database.OptionalString{Set: true, Value: ""}, nil
+	}
+
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return database.OptionalString{}, fmt.Errorf("%s 必须是字符串或 null", field)
+	}
+	value = strings.TrimSpace(value)
+	if validator != nil {
+		if err := validator(value); err != nil {
+			return database.OptionalString{}, fmt.Errorf("%s 无效: %w", field, err)
+		}
+	}
+	return database.OptionalString{Set: true, Value: value}, nil
+}
+
+func parseOptionalIntegerField(raw json.RawMessage, field string, minValue, maxValue int64) (database.OptionalNullInt64, error) {
+	if len(raw) == 0 {
+		return database.OptionalNullInt64{}, nil
+	}
+	if string(raw) == "null" {
+		return database.OptionalNullInt64{Set: true}, nil
+	}
+
+	var number json.Number
+	if err := json.Unmarshal(raw, &number); err != nil {
+		return database.OptionalNullInt64{}, fmt.Errorf("%s 必须是整数或 null", field)
+	}
+	value, err := number.Int64()
+	if err != nil {
+		return database.OptionalNullInt64{}, fmt.Errorf("%s 必须是整数或 null", field)
+	}
+	if value < minValue || value > maxValue {
+		if maxValue == math.MaxInt64 {
+			return database.OptionalNullInt64{}, fmt.Errorf("%s 超出范围，必须 >= %d", field, minValue)
+		}
+		return database.OptionalNullInt64{}, fmt.Errorf("%s 超出范围，必须在 %d..%d 之间", field, minValue, maxValue)
+	}
+	return database.OptionalNullInt64{Set: true, Value: sql.NullInt64{Int64: value, Valid: true}}, nil
+}
+
+func parseOptionalRatioField(raw json.RawMessage, field string) (optionalFloat64, error) {
+	if len(raw) == 0 {
+		return optionalFloat64{}, nil
+	}
+	if string(raw) == "null" {
+		return optionalFloat64{Set: true, Value: 0}, nil
+	}
+
+	var number json.Number
+	if err := json.Unmarshal(raw, &number); err != nil {
+		return optionalFloat64{}, fmt.Errorf("%s 必须是 0..1 之间的小数或 null", field)
+	}
+	value, err := number.Float64()
+	if err != nil {
+		return optionalFloat64{}, fmt.Errorf("%s 必须是 0..1 之间的小数或 null", field)
+	}
+	if value < 0 || value > 1 {
+		return optionalFloat64{}, fmt.Errorf("%s 超出范围，必须在 0..1 之间", field)
+	}
+	return optionalFloat64{Set: true, Value: value}, nil
+}
+
+func parseOptionalBoolField(raw json.RawMessage, field string) (database.OptionalBool, error) {
+	if len(raw) == 0 {
+		return database.OptionalBool{}, nil
+	}
+	if string(raw) == "null" {
+		return database.OptionalBool{Set: true, Value: false}, nil
+	}
+
+	var value bool
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return database.OptionalBool{}, fmt.Errorf("%s 必须是布尔值或 null", field)
+	}
+	return database.OptionalBool{Set: true, Value: value}, nil
+}
+
+func parseOptionalNullableBoolField(raw json.RawMessage, field string) (optionalNullableBool, error) {
+	if len(raw) == 0 {
+		return optionalNullableBool{}, nil
+	}
+	if string(raw) == "null" {
+		return optionalNullableBool{Set: true}, nil
+	}
+
+	var value bool
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return optionalNullableBool{}, fmt.Errorf("%s 必须是布尔值或 null", field)
+	}
+	return optionalNullableBool{Set: true, Value: &value}, nil
+}
+
+func parseOptionalIntegerSliceField(raw json.RawMessage, field string) (database.OptionalInt64Slice, error) {
+	if len(raw) == 0 {
+		return database.OptionalInt64Slice{}, nil
+	}
+	if string(raw) == "null" {
+		return database.OptionalInt64Slice{Set: true, Values: []int64{}}, nil
+	}
+
+	var values []json.Number
+	if err := json.Unmarshal(raw, &values); err != nil {
+		return database.OptionalInt64Slice{}, fmt.Errorf("%s 必须是整数数组或 null", field)
+	}
+	if len(values) == 0 {
+		return database.OptionalInt64Slice{Set: true, Values: []int64{}}, nil
+	}
+
+	unique := make(map[int64]struct{}, len(values))
+	result := make([]int64, 0, len(values))
+	for _, number := range values {
+		value, err := number.Int64()
+		if err != nil {
+			return database.OptionalInt64Slice{}, fmt.Errorf("%s 必须是整数数组或 null", field)
+		}
+		if value <= 0 {
+			return database.OptionalInt64Slice{}, fmt.Errorf("%s 中的值必须是正整数", field)
+		}
+		if _, exists := unique[value]; exists {
+			continue
+		}
+		unique[value] = struct{}{}
+		result = append(result, value)
+	}
+	sort.Slice(result, func(i, j int) bool {
+		return result[i] < result[j]
+	})
+	return database.OptionalInt64Slice{Set: true, Values: result}, nil
+}
+
+func (h *Handler) findMissingAPIKeyIDs(ctx context.Context, ids []int64) ([]int64, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+
+	keys, err := h.db.ListAPIKeys(ctx)
+	if err != nil {
+		return nil, err
+	}
+	existing := make(map[int64]struct{}, len(keys))
+	for _, key := range keys {
+		if key == nil {
+			continue
+		}
+		existing[key.ID] = struct{}{}
+	}
+
+	missing := make([]int64, 0)
+	for _, id := range ids {
+		if _, ok := existing[id]; ok {
+			continue
+		}
+		missing = append(missing, id)
+	}
+	return missing, nil
+}
+
+func nullableInt64Pointer(v sql.NullInt64) *int64 {
+	if !v.Valid {
+		return nil
+	}
+	value := v.Int64
+	return &value
+}
+
+func optionalFloat64Ptr(value optionalFloat64) *float64 {
+	if !value.Set {
+		return nil
+	}
+	v := value.Value
+	return &v
+}
+
+func optionalBoolPtr(value database.OptionalBool) *bool {
+	if !value.Set {
+		return nil
+	}
+	v := value.Value
+	return &v
+}
+
+func effectiveScoreBias(planType string, override sql.NullInt64) int64 {
+	if override.Valid {
+		return override.Int64
+	}
+	// 与 auth.defaultScoreBiasForPlan 保持一致；k12 是教育版 team (issue #282)
+	switch auth.NormalizePlanType(planType) {
+	case "pro", "plus", "team", "k12":
+		return 50
+	default:
+		return 0
+	}
+}
+
+func effectiveBaseConcurrency(override sql.NullInt64, defaultValue int64) int64 {
+	if override.Valid {
+		return override.Int64
+	}
+	return defaultValue
+}
+
+func dispatchScoreFallback(schedulerScore float64, scoreBiasEffective int64, healthTier string, status string) float64 {
+	if schedulerScore == 0 {
+		return 0
+	}
+	if !allowScoreBias(healthTier, status) {
+		return schedulerScore
+	}
+	return schedulerScore + float64(scoreBiasEffective)
+}
+
+func allowScoreBias(healthTier string, status string) bool {
+	if status != "" && status != "active" {
+		return false
+	}
+	switch strings.ToLower(healthTier) {
+	case "healthy", "warm":
+		return true
+	default:
+		return false
+	}
+}
+
+// 这里优先读取 auth 层并行实现新增的 runtime/debug 字段，字段名约定为：
+// DispatchScore / ScoreBiasEffective / BaseConcurrencyEffective。
+// 若主分支尚未集成这些字段，则回退到管理层可推导的兼容值，避免阻塞前后端联调。
+func reflectFloat64Field(value interface{}, field string) (float64, bool) {
+	v := reflect.Indirect(reflect.ValueOf(value))
+	if !v.IsValid() || v.Kind() != reflect.Struct {
+		return 0, false
+	}
+	f := v.FieldByName(field)
+	if !f.IsValid() {
+		return 0, false
+	}
+	switch f.Kind() {
+	case reflect.Float32, reflect.Float64:
+		return f.Convert(reflect.TypeOf(float64(0))).Float(), true
+	default:
+		return 0, false
+	}
+}
+
+func reflectInt64Field(value interface{}, field string) (int64, bool) {
+	v := reflect.Indirect(reflect.ValueOf(value))
+	if !v.IsValid() || v.Kind() != reflect.Struct {
+		return 0, false
+	}
+	f := v.FieldByName(field)
+	if !f.IsValid() {
+		return 0, false
+	}
+	switch f.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return f.Int(), true
+	default:
+		return 0, false
+	}
+}
+
+// getCachedRequestCounts 返回带 30 秒 TTL 的账号请求统计缓存
+func (h *Handler) getCachedRequestCounts() map[int64]*database.AccountRequestCount {
+	h.reqCountMu.RLock()
+	if h.reqCountCache != nil && time.Now().Before(h.reqCountExpiresAt) {
+		cached := h.reqCountCache
+		h.reqCountMu.RUnlock()
+		return cached
+	}
+	h.reqCountMu.RUnlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	counts, err := h.db.GetAccountRequestCounts(ctx)
+	if err != nil {
+		log.Printf("获取账号请求统计失败: %v", err)
+		return make(map[int64]*database.AccountRequestCount)
+	}
+
+	h.reqCountMu.Lock()
+	h.reqCountCache = counts
+	h.reqCountExpiresAt = time.Now().Add(30 * time.Second)
+	h.reqCountMu.Unlock()
+
+	return counts
+}
+
+func (h *Handler) getAccountUsageWindows(ctx context.Context) (map[int64]*database.AccountTimeRangeUsage, map[int64]*database.AccountTimeRangeUsage) {
+	now := time.Now()
+	usage5h, err := h.db.GetAccountTimeRangeUsage(ctx, now.Add(-5*time.Hour))
+	if err != nil {
+		log.Printf("获取账号 5h 用量统计失败: %v", err)
+		usage5h = make(map[int64]*database.AccountTimeRangeUsage)
+	}
+	usage7d, err := h.db.GetAccountTimeRangeUsage(ctx, now.AddDate(0, 0, -7))
+	if err != nil {
+		log.Printf("获取账号 7d 用量统计失败: %v", err)
+		usage7d = make(map[int64]*database.AccountTimeRangeUsage)
+	}
+	return usage5h, usage7d
+}
+
+type addAccountReq struct {
+	Name           string            `json:"name"`
+	RefreshToken   string            `json:"refresh_token"`
+	SessionToken   string            `json:"session_token"`
+	ProxyURL       string            `json:"proxy_url"`
+	CustomHeaders  map[string]string `json:"custom_headers"`
+	AllowDuplicate bool              `json:"allow_duplicate"`
+	// GroupIDs 让添加时就把新账号绑进指定分组；重复跳过的账号不受影响。
+	GroupIDs json.RawMessage `json:"group_ids"`
+}
+
+func splitAccountCredentialLines(raw string, sanitize bool) []string {
+	lines := strings.Split(raw, "\n")
+	tokens := make([]string, 0, len(lines))
+	for _, line := range lines {
+		token := strings.TrimSpace(line)
+		if sanitize {
+			token = strings.TrimSpace(security.SanitizeInput(token))
+		}
+		if token != "" {
+			tokens = append(tokens, token)
+		}
+	}
+	return tokens
+}
+
+// accountCredentialDedup 跟踪 RT/ST 原文去重（用于 RT/ST 单账号/批量添加路径）。
+// 身份型（OAuth）去重在文件导入与 AT 路径单独处理，这里只覆盖加入时无法解出身份的 RT/ST。
+type accountCredentialDedup struct {
+	existingRT map[string]bool
+	existingST map[string]bool
+	seenRT     map[string]bool
+	seenST     map[string]bool
+}
+
+func (h *Handler) newAccountCredentialDedup(ctx context.Context) *accountCredentialDedup {
+	d := &accountCredentialDedup{
+		seenRT: make(map[string]bool),
+		seenST: make(map[string]bool),
+	}
+	var err error
+	if d.existingRT, err = h.db.GetAllRefreshTokens(ctx); err != nil {
+		log.Printf("查询已有 RT 失败: %v", err)
+		d.existingRT = make(map[string]bool)
+	}
+	if d.existingST, err = h.db.GetAllSessionTokens(ctx); err != nil {
+		log.Printf("查询已有 ST 失败: %v", err)
+		d.existingST = make(map[string]bool)
+	}
+	return d
+}
+
+// checkAndMark 返回 true 表示该 seed 与已有库或本批次重复（应跳过）；非重复时记录其凭证。
+func (d *accountCredentialDedup) checkAndMark(seed tokenCredentialSeed) bool {
+	rt := strings.TrimSpace(seed.refreshToken)
+	st := strings.TrimSpace(seed.sessionToken)
+	if rt != "" {
+		if d.existingRT[rt] || d.seenRT[rt] {
+			return true
+		}
+	} else if st != "" {
+		if d.existingST[st] || d.seenST[st] {
+			return true
+		}
+	}
+	if rt != "" {
+		d.seenRT[rt] = true
+	}
+	if st != "" {
+		d.seenST[st] = true
+	}
+	return false
+}
+
+// AddAccount 添加新账号（支持批量：refresh_token/session_token 按行分割）
+func (h *Handler) AddAccount(c *gin.Context) {
+	var req addAccountReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+
+	// 输入验证和清理
+	req.Name = security.SanitizeInput(req.Name)
+	req.ProxyURL = security.SanitizeInput(req.ProxyURL)
+
+	if strings.TrimSpace(req.RefreshToken) == "" && strings.TrimSpace(req.SessionToken) == "" {
+		writeError(c, http.StatusBadRequest, "refresh_token 或 session_token 是必填字段")
+		return
+	}
+
+	// 检查XSS和SQL注入
+	if security.ContainsXSS(req.Name) || security.ContainsSQLInjection(req.Name) {
+		writeError(c, http.StatusBadRequest, "名称包含非法字符")
+		return
+	}
+
+	// 验证名称长度
+	if utf8.RuneCountInString(req.Name) > 100 {
+		writeError(c, http.StatusBadRequest, "名称长度不能超过100字符")
+		return
+	}
+
+	// 验证代理URL
+	if err := security.ValidateProxyURL(req.ProxyURL); err != nil {
+		writeError(c, http.StatusBadRequest, "代理URL无效")
+		return
+	}
+	customHeaders, err := normalizeCustomHeaders(req.CustomHeaders)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.CustomHeaders = customHeaders
+
+	// 按行分割，支持批量添加。refresh_token 与 session_token 同时填写时，
+	// session_token 可填写一行应用到所有 RT，也可与 RT 行数一一对应。
+	refreshTokens := splitAccountCredentialLines(req.RefreshToken, true)
+	sessionTokens := splitAccountCredentialLines(req.SessionToken, true)
+	total := len(refreshTokens)
+	if total == 0 {
+		total = len(sessionTokens)
+	}
+	if len(refreshTokens) > 0 && len(sessionTokens) > 1 && len(sessionTokens) != len(refreshTokens) {
+		writeError(c, http.StatusBadRequest, "session_token 行数需为 1 或与 refresh_token 行数一致")
+		return
+	}
+
+	var seeds []tokenCredentialSeed
+	for i := 0; i < total; i++ {
+		seed := tokenCredentialSeed{allowDuplicate: req.AllowDuplicate, customHeaders: customHeaders}
+		if len(refreshTokens) > 0 {
+			seed.refreshToken = refreshTokens[i]
+		}
+		if len(sessionTokens) == 1 {
+			seed.sessionToken = sessionTokens[0]
+		} else if len(sessionTokens) > 1 {
+			seed.sessionToken = sessionTokens[i]
+		}
+		seeds = append(seeds, seed)
+	}
+
+	if len(seeds) == 0 {
+		writeError(c, http.StatusBadRequest, "未找到有效的 Refresh Token 或 Session Token")
+		return
+	}
+
+	// 限制批量添加数量
+	if len(seeds) > 100 {
+		writeError(c, http.StatusBadRequest, "单次最多添加100个账号")
+		return
+	}
+
+	// 分组校验放在插账号之前：分组 ID 打错时不该留下一半已入库的账号。
+	groupCtx, groupCancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	groupIDs, err := h.resolveImportGroupIDsJSON(groupCtx, req.GroupIDs)
+	groupCancel()
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if strings.EqualFold(c.Query("stream"), "true") {
+		h.streamAddAccounts(c, req, seeds, groupIDs)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
+	defer cancel()
+
+	successCount := 0
+	failCount := 0
+	duplicateCount := 0
+	createdIDs := &importedAccountIDs{}
+
+	var dedup *accountCredentialDedup
+	if !req.AllowDuplicate {
+		dedup = h.newAccountCredentialDedup(ctx)
+	}
+
+	for i, seed := range seeds {
+		name := req.Name
+		if name == "" {
+			name = fmt.Sprintf("account-%d", i+1)
+		} else if len(seeds) > 1 {
+			name = fmt.Sprintf("%s-%d", req.Name, i+1)
+		}
+
+		if dedup != nil && dedup.checkAndMark(seed) {
+			duplicateCount++
+			log.Printf("添加账号 %d 已存在（RT/ST 重复），跳过", i+1)
+			continue
+		}
+
+		id, err := h.db.InsertAccountWithCredentials(ctx, name, tokenCredentialMap(seed), req.ProxyURL)
+		if err != nil {
+			log.Printf("批量添加账号 %d 失败: %v", i+1, err)
+			failCount++
+			continue
+		}
+
+		successCount++
+		createdIDs.add(id)
+		h.db.InsertAccountEventAsync(id, "added", "manual")
+
+		// 热加载：直接加入内存池
+		newAcc := accountFromCredentialSeed(id, req.ProxyURL, seed)
+		h.store.AddAccount(newAcc)
+
+		if newAcc.GetAccessToken() != "" {
+			h.triggerImportedAccountUsageProbe(id, "manual_add")
+		} else if !h.store.GetLazyMode() {
+			// 异步刷新 AT，刷新成功后立即做 wham 用量采样。
+			h.startDBBackgroundTask(func(ctx context.Context) {
+				h.refreshImportedAccountAndProbe(ctx, id, "manual_add_refresh")
+			})
+		}
+	}
+
+	// 记录安全审计日志
+	security.SecurityAuditLog("ACCOUNTS_ADDED", fmt.Sprintf("success=%d duplicate=%d failed=%d ip=%s", successCount, duplicateCount, failCount, c.ClientIP()))
+
+	msg := fmt.Sprintf("成功添加 %d 个账号", successCount)
+	if duplicateCount > 0 {
+		msg += fmt.Sprintf("，%d 个重复跳过", duplicateCount)
+	}
+	if failCount > 0 {
+		msg += fmt.Sprintf("，%d 个失败", failCount)
+	}
+	boundGroups := len(groupIDs) > 0
+	if err := h.bindImportedAccountGroups(ctx, createdIDs.snapshot(), groupIDs); err != nil {
+		// 账号已入库，只是分组没绑上——必须说出来，否则用户以为绑好了。
+		boundGroups = false
+		msg += "，但分组绑定失败: " + err.Error()
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message":      msg,
+		"success":      successCount,
+		"duplicate":    duplicateCount,
+		"failed":       failCount,
+		"bound_groups": boundGroups,
+		"group_ids":    groupIDs,
+	})
+}
+
+func (h *Handler) streamAddAccounts(c *gin.Context, req addAccountReq, seeds []tokenCredentialSeed, groupIDs []int64) {
+	setupSSE(c)
+
+	total := len(seeds)
+	successCount := 0
+	failCount := 0
+	duplicateCount := 0
+	sendImportEvent(c, importEvent{
+		Type: "progress", Current: 0, Total: total,
+		Success: 0, Duplicate: 0, Failed: 0,
+	})
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
+	defer cancel()
+
+	var dedup *accountCredentialDedup
+	if !req.AllowDuplicate {
+		dedup = h.newAccountCredentialDedup(ctx)
+	}
+	createdIDs := &importedAccountIDs{}
+
+	for i, seed := range seeds {
+		name := req.Name
+		if name == "" {
+			name = fmt.Sprintf("account-%d", i+1)
+		} else if len(seeds) > 1 {
+			name = fmt.Sprintf("%s-%d", req.Name, i+1)
+		}
+
+		if dedup != nil && dedup.checkAndMark(seed) {
+			duplicateCount++
+			sendImportEvent(c, importEvent{
+				Type: "progress", Current: i + 1, Total: total,
+				Success: successCount, Duplicate: duplicateCount, Failed: failCount,
+			})
+			continue
+		}
+
+		id, err := h.db.InsertAccountWithCredentials(ctx, name, tokenCredentialMap(seed), req.ProxyURL)
+		if err != nil {
+			log.Printf("批量添加账号 %d 失败: %v", i+1, err)
+			failCount++
+			sendImportEvent(c, importEvent{
+				Type: "progress", Current: i + 1, Total: total,
+				Success: successCount, Duplicate: duplicateCount, Failed: failCount,
+			})
+			continue
+		}
+
+		successCount++
+		createdIDs.add(id)
+		h.db.InsertAccountEventAsync(id, "added", "manual")
+
+		newAcc := accountFromCredentialSeed(id, req.ProxyURL, seed)
+		h.store.AddAccount(newAcc)
+
+		if newAcc.GetAccessToken() != "" {
+			h.triggerImportedAccountUsageProbe(id, "manual_add")
+		} else if !h.store.GetLazyMode() {
+			h.startDBBackgroundTask(func(ctx context.Context) {
+				h.refreshImportedAccountAndProbe(ctx, id, "manual_add_refresh")
+			})
+		}
+
+		sendImportEvent(c, importEvent{
+			Type: "progress", Current: i + 1, Total: total,
+			Success: successCount, Duplicate: duplicateCount, Failed: failCount,
+		})
+	}
+
+	security.SecurityAuditLog("ACCOUNTS_ADDED", fmt.Sprintf("success=%d duplicate=%d failed=%d ip=%s", successCount, duplicateCount, failCount, c.ClientIP()))
+	// 绑定必须在 complete 事件之前完成：前端收到 complete 就会刷新列表。
+	if err := h.bindImportedAccountGroups(ctx, createdIDs.snapshot(), groupIDs); err != nil {
+		sendImportEvent(c, importEvent{
+			Type: "progress", Current: total, Total: total,
+			Success: successCount, Duplicate: duplicateCount, Failed: failCount,
+			Warning: "账号已添加，但分组绑定失败: " + err.Error(),
+		})
+	}
+	sendImportEvent(c, importEvent{
+		Type: "complete", Current: total, Total: total,
+		Success: successCount, Duplicate: duplicateCount, Failed: failCount,
+	})
+}
+
+// addATAccountReq AT 模式添加账号请求
+type addATAccountReq struct {
+	Name           string            `json:"name"`
+	AccessToken    string            `json:"access_token"`
+	ProxyURL       string            `json:"proxy_url"`
+	CustomHeaders  map[string]string `json:"custom_headers"`
+	AllowDuplicate bool              `json:"allow_duplicate"`
+	// GroupIDs 让添加时就把新账号绑进指定分组；重复跳过与命中已有身份被更新的账号不受影响。
+	GroupIDs json.RawMessage `json:"group_ids"`
+}
+
+// AddATAccount 添加 AT-only 账号（支持批量：access_token 按行分割）
+func (h *Handler) AddATAccount(c *gin.Context) {
+	var req addATAccountReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+
+	req.Name = security.SanitizeInput(req.Name)
+	req.ProxyURL = security.SanitizeInput(req.ProxyURL)
+
+	if req.AccessToken == "" {
+		writeError(c, http.StatusBadRequest, "access_token 是必填字段")
+		return
+	}
+
+	if security.ContainsXSS(req.Name) || security.ContainsSQLInjection(req.Name) {
+		writeError(c, http.StatusBadRequest, "名称包含非法字符")
+		return
+	}
+
+	if utf8.RuneCountInString(req.Name) > 100 {
+		writeError(c, http.StatusBadRequest, "名称长度不能超过100字符")
+		return
+	}
+
+	if err := security.ValidateProxyURL(req.ProxyURL); err != nil {
+		writeError(c, http.StatusBadRequest, "代理URL无效")
+		return
+	}
+	customHeaders, err := normalizeCustomHeaders(req.CustomHeaders)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.CustomHeaders = customHeaders
+
+	// 按行分割，支持批量添加
+	lines := strings.Split(req.AccessToken, "\n")
+	var tokens []string
+	for _, line := range lines {
+		t := strings.TrimSpace(line)
+		if t != "" {
+			tokens = append(tokens, t)
+		}
+	}
+
+	if len(tokens) == 0 {
+		writeError(c, http.StatusBadRequest, "未找到有效的 Access Token")
+		return
+	}
+
+	if len(tokens) > 100 {
+		writeError(c, http.StatusBadRequest, "单次最多添加100个账号")
+		return
+	}
+
+	groupCtx, groupCancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	groupIDs, err := h.resolveImportGroupIDsJSON(groupCtx, req.GroupIDs)
+	groupCancel()
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if strings.EqualFold(c.Query("stream"), "true") {
+		h.streamAddATAccounts(c, req, tokens, groupIDs)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
+	defer cancel()
+
+	successCount := 0
+	failCount := 0
+	updatedCount := 0
+	duplicateCount := 0
+	createdIDs := &importedAccountIDs{}
+
+	// AT 去重：非身份型 AT-only（无法从 JWT 解出 email + workspace_id，如 codex_at）
+	// 按 access_token 原文去重；身份型 AT 由 upsertOAuthIdentityAccount 按 OAuth 身份
+	//（email + workspace_id）去重/更新。允许重复仅对 workspace_id 为空的账号生效。
+	existingATs := make(map[string]bool)
+	seenAT := make(map[string]bool)
+	if !req.AllowDuplicate {
+		if got, err := h.db.GetAllAccessTokens(ctx); err != nil {
+			log.Printf("查询已有 AT 失败: %v", err)
+		} else {
+			existingATs = got
+		}
+	}
+
+	for i, at := range tokens {
+		name := req.Name
+		if name == "" {
+			name = fmt.Sprintf("at-account-%d", i+1)
+		} else if len(tokens) > 1 {
+			name = fmt.Sprintf("%s-%d", req.Name, i+1)
+		}
+
+		seed := normalizeTokenCredentialSeed(tokenCredentialSeed{
+			accessToken:    at,
+			allowDuplicate: req.AllowDuplicate,
+			customHeaders:  customHeaders,
+		})
+		if seed.email != "" && seed.workspaceID != "" {
+			id, updated, err := h.upsertOAuthIdentityAccount(ctx, name, req.ProxyURL, seed, "manual_at")
+			if err != nil {
+				log.Printf("添加 AT 账号 %d 失败: %v", i+1, err)
+				failCount++
+				continue
+			}
+			if updated {
+				// 已有账号只更新凭证，不计入"新增"。
+				updatedCount++
+				log.Printf("AT 账号 %d 命中已有身份并更新凭证 (id=%d)", i+1, id)
+			} else {
+				successCount++
+				createdIDs.add(id)
+				log.Printf("AT 账号 %d 已加入号池 (id=%d)", i+1, id)
+			}
+			continue
+		}
+
+		if !req.AllowDuplicate {
+			if existingATs[at] || seenAT[at] {
+				duplicateCount++
+				log.Printf("AT 账号 %d 已存在（access_token 重复），跳过", i+1)
+				continue
+			}
+			seenAT[at] = true
+		}
+
+		id, err := h.db.InsertATAccount(ctx, name, at, req.ProxyURL)
+		if err != nil {
+			log.Printf("添加 AT 账号 %d 失败: %v", i+1, err)
+			failCount++
+			continue
+		}
+
+		successCount++
+		createdIDs.add(id)
+		h.db.InsertAccountEventAsync(id, "added", "manual_at")
+
+		// 热加载到内存池（AT-only，无 RT）。codex_at 不走 JWT 解码，
+		// 身份信息后续由 wham 用量查询补齐。
+		newAcc := accountFromCredentialSeed(id, req.ProxyURL, seed)
+		h.store.AddAccount(newAcc)
+
+		// 将解析/识别到的信息持久化到数据库。
+		if creds := tokenCredentialMap(seed); len(creds) > 0 {
+			if err := h.db.UpdateCredentials(ctx, id, creds); err != nil {
+				log.Printf("AT 账号 %d 更新 credentials 失败: %v", id, err)
+			}
+		}
+		// 触发 wham 用量探针：codex_at 的身份此刻未知，探针补齐身份后会回查
+		// 并合并同身份的已有账号（见 probeImportedAccountUsage）。
+		h.triggerImportedAccountUsageProbe(id, "manual_at")
+		log.Printf("AT 账号 %d 已加入号池 (id=%d, email=%s)", i+1, id, newAcc.Email)
+	}
+
+	security.SecurityAuditLog("AT_ACCOUNTS_ADDED", fmt.Sprintf("success=%d updated=%d duplicate=%d failed=%d ip=%s", successCount, updatedCount, duplicateCount, failCount, c.ClientIP()))
+
+	msg := fmt.Sprintf("成功新增 %d 个 AT 账号", successCount)
+	if updatedCount > 0 {
+		msg += fmt.Sprintf("，%d 个已有账号更新", updatedCount)
+	}
+	if duplicateCount > 0 {
+		msg += fmt.Sprintf("，%d 个重复跳过", duplicateCount)
+	}
+	if failCount > 0 {
+		msg += fmt.Sprintf("，%d 个失败", failCount)
+	}
+	boundGroups := len(groupIDs) > 0
+	if err := h.bindImportedAccountGroups(ctx, createdIDs.snapshot(), groupIDs); err != nil {
+		boundGroups = false
+		msg += "，但分组绑定失败: " + err.Error()
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message":      msg,
+		"success":      successCount,
+		"updated":      updatedCount,
+		"duplicate":    duplicateCount,
+		"failed":       failCount,
+		"bound_groups": boundGroups,
+		"group_ids":    groupIDs,
+	})
+}
+
+// streamAddATAccounts 以 SSE 流式推送 AT 批量添加进度（与 streamAddAccounts 对齐）。
+func (h *Handler) streamAddATAccounts(c *gin.Context, req addATAccountReq, tokens []string, groupIDs []int64) {
+	setupSSE(c)
+
+	total := len(tokens)
+	successCount := 0
+	failCount := 0
+	updatedCount := 0
+	duplicateCount := 0
+	sendImportEvent(c, importEvent{
+		Type: "progress", Current: 0, Total: total,
+		Success: 0, Updated: 0, Duplicate: 0, Failed: 0,
+	})
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
+	defer cancel()
+
+	existingATs := make(map[string]bool)
+	seenAT := make(map[string]bool)
+	if !req.AllowDuplicate {
+		if got, err := h.db.GetAllAccessTokens(ctx); err != nil {
+			log.Printf("查询已有 AT 失败: %v", err)
+		} else {
+			existingATs = got
+		}
+	}
+
+	progress := func(current int) {
+		sendImportEvent(c, importEvent{
+			Type: "progress", Current: current, Total: total,
+			Success: successCount, Updated: updatedCount, Duplicate: duplicateCount, Failed: failCount,
+		})
+	}
+	createdIDs := &importedAccountIDs{}
+
+	for i, at := range tokens {
+		name := req.Name
+		if name == "" {
+			name = fmt.Sprintf("at-account-%d", i+1)
+		} else if total > 1 {
+			name = fmt.Sprintf("%s-%d", req.Name, i+1)
+		}
+
+		seed := normalizeTokenCredentialSeed(tokenCredentialSeed{accessToken: at, allowDuplicate: req.AllowDuplicate, customHeaders: req.CustomHeaders})
+		if seed.email != "" && seed.workspaceID != "" {
+			id, updated, err := h.upsertOAuthIdentityAccount(ctx, name, req.ProxyURL, seed, "manual_at")
+			if err != nil {
+				log.Printf("添加 AT 账号 %d 失败: %v", i+1, err)
+				failCount++
+			} else if updated {
+				// 已有账号只更新凭证，不计入"新增"（重复添加时新增应为 0）。
+				updatedCount++
+				log.Printf("AT 账号 %d 命中已有身份并更新凭证 (id=%d)", i+1, id)
+			} else {
+				successCount++
+				createdIDs.add(id)
+				log.Printf("AT 账号 %d 已加入号池 (id=%d)", i+1, id)
+			}
+			progress(i + 1)
+			continue
+		}
+
+		if !req.AllowDuplicate {
+			if existingATs[at] || seenAT[at] {
+				duplicateCount++
+				progress(i + 1)
+				continue
+			}
+			seenAT[at] = true
+		}
+
+		id, err := h.db.InsertATAccount(ctx, name, at, req.ProxyURL)
+		if err != nil {
+			log.Printf("添加 AT 账号 %d 失败: %v", i+1, err)
+			failCount++
+			progress(i + 1)
+			continue
+		}
+
+		successCount++
+		createdIDs.add(id)
+		h.db.InsertAccountEventAsync(id, "added", "manual_at")
+		newAcc := accountFromCredentialSeed(id, req.ProxyURL, seed)
+		h.store.AddAccount(newAcc)
+		if creds := tokenCredentialMap(seed); len(creds) > 0 {
+			if err := h.db.UpdateCredentials(ctx, id, creds); err != nil {
+				log.Printf("AT 账号 %d 更新 credentials 失败: %v", id, err)
+			}
+		}
+		// 与非流式路径一致：探针补齐 codex_at 身份后回查合并同身份的已有账号。
+		h.triggerImportedAccountUsageProbe(id, "manual_at")
+		progress(i + 1)
+	}
+
+	security.SecurityAuditLog("AT_ACCOUNTS_ADDED", fmt.Sprintf("success=%d updated=%d duplicate=%d failed=%d ip=%s", successCount, updatedCount, duplicateCount, failCount, c.ClientIP()))
+	// 绑定必须在 complete 事件之前完成：前端收到 complete 就会刷新列表。
+	if err := h.bindImportedAccountGroups(ctx, createdIDs.snapshot(), groupIDs); err != nil {
+		sendImportEvent(c, importEvent{
+			Type: "progress", Current: total, Total: total,
+			Success: successCount, Updated: updatedCount, Duplicate: duplicateCount, Failed: failCount,
+			Warning: "账号已添加，但分组绑定失败: " + err.Error(),
+		})
+	}
+	sendImportEvent(c, importEvent{
+		Type: "complete", Current: total, Total: total,
+		Success: successCount, Updated: updatedCount, Duplicate: duplicateCount, Failed: failCount,
+	})
+}
+
+type addOpenAIResponsesAccountReq struct {
+	Name                    string            `json:"name"`
+	BaseURL                 string            `json:"base_url"`
+	APIKey                  string            `json:"api_key"`
+	Models                  []string          `json:"models"`
+	ModelMapping            string            `json:"model_mapping"`
+	CodexClientMetadataMode *string           `json:"codex_client_metadata_mode"`
+	ProxyURL                string            `json:"proxy_url"`
+	CustomHeaders           map[string]string `json:"custom_headers"`
+}
+
+type fetchOpenAIResponsesModelsReq struct {
+	AccountID int64  `json:"account_id"`
+	BaseURL   string `json:"base_url"`
+	APIKey    string `json:"api_key"`
+	ProxyURL  string `json:"proxy_url"`
+}
+
+func (h *Handler) AddOpenAIResponsesAccount(c *gin.Context) {
+	var req addOpenAIResponsesAccountReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+
+	req.Name = security.SanitizeInput(req.Name)
+	req.ProxyURL = security.SanitizeInput(req.ProxyURL)
+	req.APIKey = strings.TrimSpace(req.APIKey)
+	baseURL, err := auth.NormalizeOpenAIResponsesBaseURL(req.BaseURL)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	models := auth.NormalizeOpenAIResponsesModels(req.Models)
+
+	if req.APIKey == "" {
+		writeError(c, http.StatusBadRequest, "API Key 是必填字段")
+		return
+	}
+	if len(models) == 0 {
+		writeError(c, http.StatusBadRequest, "至少需要添加一个模型")
+		return
+	}
+	if security.ContainsXSS(req.Name) || security.ContainsSQLInjection(req.Name) {
+		writeError(c, http.StatusBadRequest, "名称包含非法字符")
+		return
+	}
+	if utf8.RuneCountInString(req.Name) > 100 {
+		writeError(c, http.StatusBadRequest, "名称长度不能超过100字符")
+		return
+	}
+	if err := security.ValidateProxyURL(req.ProxyURL); err != nil {
+		writeError(c, http.StatusBadRequest, "代理URL无效")
+		return
+	}
+	customHeaders, err := normalizeCustomHeaders(req.CustomHeaders)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	modelMapping, err := normalizeAccountModelMapping(req.ModelMapping)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	codexClientMetadataMode := auth.CodexClientMetadataModeAuto
+	if req.CodexClientMetadataMode != nil {
+		if !auth.IsValidCodexClientMetadataMode(*req.CodexClientMetadataMode) {
+			writeError(c, http.StatusBadRequest, "codex_client_metadata_mode 必须是 auto、always 或 off")
+			return
+		}
+		codexClientMetadataMode = auth.NormalizeCodexClientMetadataMode(*req.CodexClientMetadataMode)
+	}
+	for _, model := range models {
+		if err := security.ValidateModelName(model); err != nil {
+			writeError(c, http.StatusBadRequest, fmt.Sprintf("模型名称无效: %s", model))
+			return
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+	defer cancel()
+
+	existing, err := h.db.GetAllOpenAIAPIKeys(ctx)
+	if err != nil {
+		writeInternalError(c, err)
+		return
+	}
+	if existing[req.APIKey] {
+		writeError(c, http.StatusConflict, "该 API Key 已存在")
+		return
+	}
+
+	name := req.Name
+	if name == "" {
+		name = "openai-responses"
+	}
+	credentials := map[string]interface{}{
+		"upstream_type":              auth.UpstreamOpenAIResponses,
+		"base_url":                   baseURL,
+		"api_key":                    req.APIKey,
+		"models":                     models,
+		"model_mapping":              modelMapping,
+		"codex_client_metadata_mode": codexClientMetadataMode,
+		"plan_type":                  "api",
+		"email":                      baseURL,
+	}
+	if len(customHeaders) > 0 {
+		credentials["custom_headers"] = cloneCustomHeaders(customHeaders)
+	}
+	id, err := h.db.InsertOpenAIResponsesAccount(ctx, name, credentials, req.ProxyURL)
+	if err != nil {
+		writeInternalError(c, err)
+		return
+	}
+	h.db.InsertAccountEventAsync(id, "added", "manual_openai_responses")
+
+	h.store.AddAccount(&auth.Account{
+		DBID:                    id,
+		ProxyURL:                req.ProxyURL,
+		HealthTier:              auth.HealthTierHealthy,
+		UpstreamType:            auth.UpstreamOpenAIResponses,
+		BaseURL:                 baseURL,
+		APIKey:                  req.APIKey,
+		Models:                  models,
+		ModelMapping:            modelMapping,
+		CodexClientMetadataMode: codexClientMetadataMode,
+		CustomHeaders:           customHeaders,
+		Email:                   baseURL,
+		PlanType:                "api",
+	})
+
+	security.SecurityAuditLog("OPENAI_RESPONSES_ACCOUNT_ADDED", fmt.Sprintf("account_id=%d models=%d ip=%s", id, len(models), c.ClientIP()))
+	c.JSON(http.StatusOK, gin.H{
+		"message": "成功添加 OpenAI Responses API 账号",
+		"id":      id,
+	})
+}
+
+func (h *Handler) FetchOpenAIResponsesModels(c *gin.Context) {
+	var req fetchOpenAIResponsesModelsReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+
+	req.APIKey = strings.TrimSpace(req.APIKey)
+	req.ProxyURL = security.SanitizeInput(req.ProxyURL)
+	if req.AccountID > 0 && req.APIKey == "" {
+		row, err := h.db.GetAccountByID(c.Request.Context(), req.AccountID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				writeError(c, http.StatusNotFound, "账号不存在")
+				return
+			}
+			writeInternalError(c, err)
+			return
+		}
+		if !strings.EqualFold(strings.TrimSpace(row.GetCredential("upstream_type")), auth.UpstreamOpenAIResponses) {
+			writeError(c, http.StatusBadRequest, "仅 OpenAI Responses API 账号支持使用已保存的 API Key 获取模型")
+			return
+		}
+		req.APIKey = row.GetCredential("api_key")
+		if strings.TrimSpace(req.BaseURL) == "" {
+			req.BaseURL = row.GetCredential("base_url")
+		}
+		if strings.TrimSpace(req.ProxyURL) == "" {
+			req.ProxyURL = row.ProxyURL
+		}
+	}
+	baseURL, err := auth.NormalizeOpenAIResponsesBaseURL(req.BaseURL)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.APIKey == "" {
+		writeError(c, http.StatusBadRequest, "API Key 是必填字段")
+		return
+	}
+	if err := security.ValidateProxyURL(req.ProxyURL); err != nil {
+		writeError(c, http.StatusBadRequest, "代理URL无效")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 20*time.Second)
+	defer cancel()
+	models, err := fetchOpenAIResponsesModelIDs(ctx, baseURL, req.APIKey, req.ProxyURL)
+	if err != nil {
+		writeError(c, http.StatusBadGateway, err.Error())
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"models":   models,
+		"base_url": baseURL,
+	})
+}
+
+func (h *Handler) UpdateOpenAIResponsesAccount(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "无效的账号 ID")
+		return
+	}
+
+	var req addOpenAIResponsesAccountReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	req.Name = security.SanitizeInput(req.Name)
+	req.ProxyURL = security.SanitizeInput(req.ProxyURL)
+	req.APIKey = strings.TrimSpace(req.APIKey)
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+	defer cancel()
+	row, err := h.db.GetAccountByID(ctx, id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(c, http.StatusNotFound, "账号不存在")
+			return
+		}
+		writeInternalError(c, err)
+		return
+	}
+	if !strings.EqualFold(strings.TrimSpace(row.GetCredential("upstream_type")), auth.UpstreamOpenAIResponses) {
+		writeError(c, http.StatusBadRequest, "仅 OpenAI Responses API 账号支持账号设置")
+		return
+	}
+
+	baseURL, err := auth.NormalizeOpenAIResponsesBaseURL(req.BaseURL)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	models := auth.NormalizeOpenAIResponsesModels(req.Models)
+	if len(models) == 0 {
+		writeError(c, http.StatusBadRequest, "至少需要添加一个模型")
+		return
+	}
+	if security.ContainsXSS(req.Name) || security.ContainsSQLInjection(req.Name) {
+		writeError(c, http.StatusBadRequest, "名称包含非法字符")
+		return
+	}
+	if utf8.RuneCountInString(req.Name) > 100 {
+		writeError(c, http.StatusBadRequest, "名称长度不能超过100字符")
+		return
+	}
+	if err := security.ValidateProxyURL(req.ProxyURL); err != nil {
+		writeError(c, http.StatusBadRequest, "代理URL无效")
+		return
+	}
+	customHeaders, err := normalizeCustomHeaders(req.CustomHeaders)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	modelMapping, err := normalizeAccountModelMapping(req.ModelMapping)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	codexClientMetadataMode := auth.NormalizeCodexClientMetadataMode(row.GetCredential("codex_client_metadata_mode"))
+	if req.CodexClientMetadataMode != nil {
+		if !auth.IsValidCodexClientMetadataMode(*req.CodexClientMetadataMode) {
+			writeError(c, http.StatusBadRequest, "codex_client_metadata_mode 必须是 auto、always 或 off")
+			return
+		}
+		codexClientMetadataMode = auth.NormalizeCodexClientMetadataMode(*req.CodexClientMetadataMode)
+	}
+	for _, model := range models {
+		if err := security.ValidateModelName(model); err != nil {
+			writeError(c, http.StatusBadRequest, fmt.Sprintf("模型名称无效: %s", model))
+			return
+		}
+	}
+
+	name := req.Name
+	if name == "" {
+		name = row.Name
+	}
+	if name == "" {
+		name = "openai-responses"
+	}
+
+	credentials := map[string]interface{}{
+		"upstream_type":              auth.UpstreamOpenAIResponses,
+		"base_url":                   baseURL,
+		"models":                     models,
+		"model_mapping":              modelMapping,
+		"codex_client_metadata_mode": codexClientMetadataMode,
+		"plan_type":                  "api",
+		"email":                      baseURL,
+		"custom_headers":             cloneCustomHeaders(customHeaders),
+	}
+	if req.APIKey != "" {
+		credentials["api_key"] = req.APIKey
+	}
+	if req.APIKey == "" && strings.TrimSpace(row.GetCredential("api_key")) == "" {
+		writeError(c, http.StatusBadRequest, "API Key 是必填字段")
+		return
+	}
+
+	if err := h.db.UpdateOpenAIResponsesAccount(ctx, id, name, credentials, req.ProxyURL); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(c, http.StatusNotFound, "账号不存在")
+			return
+		}
+		writeInternalError(c, err)
+		return
+	}
+	if h.store != nil {
+		h.store.ApplyOpenAIResponsesConfig(id, baseURL, req.APIKey, models, modelMapping, codexClientMetadataMode, req.ProxyURL)
+		h.store.ApplyAccountCustomHeaders(id, customHeaders)
+	}
+	h.db.InsertAccountEventAsync(id, "updated", "manual_openai_responses")
+
+	writeMessage(c, http.StatusOK, "OpenAI Responses API 账号设置已更新")
+}
+
+func fetchOpenAIResponsesModelIDs(ctx context.Context, baseURL, apiKey, proxyURL string) ([]string, error) {
+	endpoint := auth.OpenAIResponsesEndpoint(baseURL, "/v1/models")
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	baseDialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	transport.DialContext = baseDialer.DialContext
+	if err := auth.ConfigureTransportProxy(transport, proxyURL, baseDialer); err != nil {
+		return nil, fmt.Errorf("代理URL无效: %w", err)
+	}
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   20 * time.Second,
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, fmt.Errorf("创建模型列表请求失败: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("请求 /v1/models 失败: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		message := strings.TrimSpace(gjson.GetBytes(body, "error.message").String())
+		if message == "" {
+			message = strings.TrimSpace(string(body))
+		}
+		if message == "" {
+			message = http.StatusText(resp.StatusCode)
+		}
+		return nil, fmt.Errorf("/v1/models 返回 %d: %s", resp.StatusCode, message)
+	}
+
+	var payload struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, fmt.Errorf("解析 /v1/models 响应失败: %w", err)
+	}
+	models := make([]string, 0, len(payload.Data))
+	for _, item := range payload.Data {
+		models = append(models, item.ID)
+	}
+	models = auth.NormalizeOpenAIResponsesModels(models)
+	if len(models) == 0 {
+		return nil, fmt.Errorf("/v1/models 未返回可用模型")
+	}
+	return models, nil
+}
+
+type updateAccountModelsRequest struct {
+	Models []string `json:"models"`
+}
+
+// UpdateAccountModels 设置 Codex OAuth 账号的支持模型白名单。
+// 空数组 = 清空白名单，放行全部模型；非空时调度器只会把白名单内模型的请求派给该账号。
+func (h *Handler) UpdateAccountModels(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "无效的账号 ID")
+		return
+	}
+	var req updateAccountModelsRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	models := auth.NormalizeAccountModels(req.Models)
+	if len(models) > 200 {
+		writeError(c, http.StatusBadRequest, "模型数量不能超过 200")
+		return
+	}
+	for _, model := range models {
+		if err := security.ValidateModelName(model); err != nil {
+			writeError(c, http.StatusBadRequest, fmt.Sprintf("模型名称无效: %s", model))
+			return
+		}
+	}
+
+	account := h.store.FindByID(id)
+	if account == nil {
+		writeError(c, http.StatusNotFound, "账号不在运行时池中")
+		return
+	}
+	if account.IsRelayStyle() {
+		writeError(c, http.StatusBadRequest, "中转/Grok 账号请在账号设置中编辑模型列表")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+	if err := h.db.UpdateCredentials(ctx, id, map[string]interface{}{"models": models}); err != nil {
+		writeInternalError(c, err)
+		return
+	}
+	h.store.ApplyAccountModels(id, models)
+	h.db.InsertAccountEventAsync(id, "updated", "account_models")
+	c.JSON(http.StatusOK, gin.H{"models": models})
+}
+
+// SyncAccountUpstreamModels 用账号自身凭据实时拉取上游模型清单，
+// 返回该账号真实可用的模型 slug 列表。只读不落库，由管理端确认后再保存为白名单。
+func (h *Handler) SyncAccountUpstreamModels(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "无效的账号 ID")
+		return
+	}
+	account := h.store.FindByID(id)
+	if account == nil {
+		writeError(c, http.StatusNotFound, "账号不在运行时池中")
+		return
+	}
+	if account.IsGrokAPI() {
+		// Grok 账号：用自身凭据拉取 Grok 上游模型目录
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 20*time.Second)
+		defer cancel()
+		models, err := proxy.FetchGrokModelIDs(ctx, account, h.store.ResolveProxyForAccount(account))
+		if err != nil {
+			writeError(c, http.StatusBadGateway, fmt.Sprintf("拉取 Grok 上游模型目录失败: %s", err.Error()))
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"models": models})
+		return
+	}
+	if account.IsOpenAIResponsesAPI() {
+		writeError(c, http.StatusBadRequest, "OpenAI Responses API 账号请使用账号设置中的模型同步")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 20*time.Second)
+	defer cancel()
+	manifest, err := proxy.FetchCodexModelsManifest(ctx, account, h.store.ResolveProxyForAccount(account), "", "")
+	if err != nil {
+		writeError(c, http.StatusBadGateway, fmt.Sprintf("拉取上游模型清单失败: %s", err.Error()))
+		return
+	}
+	models := auth.NormalizeAccountModels(proxy.ExtractManifestModelSlugs(manifest.Body))
+	if len(models) == 0 {
+		writeError(c, http.StatusBadGateway, "上游模型清单未返回可用模型")
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"models": models})
+}
+
+// importToken 导入时的统一 token 载体
+type importToken struct {
+	refreshToken          string
+	sessionToken          string
+	accessToken           string // AT-only 兼容路径
+	name                  string
+	email                 string
+	idToken               string
+	accountID             string
+	chatgptAccountID      string // sub2api 等导出格式中的 ChatGPT 账号唯一标识，用于精确去重
+	planType              string
+	expiresAt             string
+	codex7DUsedPercent    string
+	codex7DResetAt        string
+	codex5HUsedPercent    string
+	codex5HResetAt        string
+	codex5HUsageUpdatedAt string
+	codexUsageUpdatedAt   string
+	// Agent Identity（auth_mode=agentIdentity）：无 RT/ST/AT，凭私钥动态签名。
+	agentRuntimeID  string
+	agentPrivateKey string
+	agentTaskID     string
+	chatgptUserID   string
+	agentFedRAMP    bool
+}
+
+func (t importToken) isAgentIdentity() bool {
+	return strings.TrimSpace(t.agentRuntimeID) != "" && strings.TrimSpace(t.agentPrivateKey) != ""
+}
+
+// jsonAgentIdentityNode 是 CLIProxyAPI/Sub2Api 导出里的 agent_identity 子对象。
+type jsonAgentIdentityNode struct {
+	AgentRuntimeID  string `json:"agent_runtime_id"`
+	AgentPrivateKey string `json:"agent_private_key"`
+	TaskID          string `json:"task_id"`
+	AccountID       string `json:"account_id"`
+	ChatGPTUserID   string `json:"chatgpt_user_id"`
+	Email           string `json:"email"`
+	PlanType        string `json:"plan_type"`
+	FedRAMP         bool   `json:"chatgpt_account_is_fedramp"`
+}
+
+// agentIdentityNodeFromFlatCredentials 从平铺在 credentials 里的 Agent Identity 字段
+// 合成 agent_identity 节点：sub2api / codex2api 的账号导出把这些字段直接摊在
+// credentials 对象上（auth_mode=agentIdentity + agent_runtime_id…），不套
+// agent_identity 子对象。既有子对象则不必调用本函数。
+func agentIdentityNodeFromFlatCredentials(authMode, runtimeID, privateKey, taskID, accountID, userID, email, planType string, fedramp bool) *jsonAgentIdentityNode {
+	runtimeID = strings.TrimSpace(runtimeID)
+	// 仅当 auth_mode 声明或带 runtime_id 时才认为是 Agent Identity 平铺形态。
+	if !strings.EqualFold(strings.TrimSpace(authMode), auth.CodexAuthModeAgentIdentity) && runtimeID == "" {
+		return nil
+	}
+	if runtimeID == "" || strings.TrimSpace(privateKey) == "" {
+		return nil
+	}
+	return &jsonAgentIdentityNode{
+		AgentRuntimeID:  runtimeID,
+		AgentPrivateKey: strings.TrimSpace(privateKey),
+		TaskID:          strings.TrimSpace(taskID),
+		AccountID:       strings.TrimSpace(accountID),
+		ChatGPTUserID:   strings.TrimSpace(userID),
+		Email:           strings.TrimSpace(email),
+		PlanType:        strings.TrimSpace(planType),
+		FedRAMP:         fedramp,
+	}
+}
+
+// agentIdentityImportTokenFromNode 把 agent_identity 子对象转成 importToken（无有效字段时返回 ok=false）。
+func agentIdentityImportTokenFromNode(node *jsonAgentIdentityNode, fallbackName string) (importToken, bool) {
+	if node == nil {
+		return importToken{}, false
+	}
+	runtimeID := strings.TrimSpace(node.AgentRuntimeID)
+	privateKey := strings.TrimSpace(node.AgentPrivateKey)
+	if runtimeID == "" || privateKey == "" {
+		return importToken{}, false
+	}
+	email := strings.TrimSpace(node.Email)
+	name := firstNonEmpty(fallbackName, email)
+	return importToken{
+		name:            name,
+		email:           email,
+		accountID:       strings.TrimSpace(node.AccountID),
+		planType:        strings.TrimSpace(node.PlanType),
+		agentRuntimeID:  runtimeID,
+		agentPrivateKey: privateKey,
+		agentTaskID:     strings.TrimSpace(node.TaskID),
+		chatgptUserID:   strings.TrimSpace(node.ChatGPTUserID),
+		agentFedRAMP:    node.FedRAMP,
+	}, true
+}
+
+// jsonAccountEntry CLIProxyAPI 凭证 JSON 条目
+type jsonAccountEntry struct {
+	AuthMode              string                 `json:"auth_mode"`
+	AgentIdentity         *jsonAgentIdentityNode `json:"agent_identity"`
+	AgentRuntimeID        string                 `json:"agent_runtime_id"`
+	AgentPrivateKey       string                 `json:"agent_private_key"`
+	AgentTaskID           string                 `json:"task_id"`
+	ChatGPTUserID         string                 `json:"chatgpt_user_id"`
+	AgentFedRAMP          bool                   `json:"chatgpt_account_is_fedramp"`
+	RefreshToken          string                 `json:"refresh_token"`
+	SessionToken          string                 `json:"session_token"`
+	SessionTokenCamel     string                 `json:"sessionToken"`
+	AccessToken           string                 `json:"access_token"`
+	AccessTokenCamel      string                 `json:"accessToken"`
+	IDToken               string                 `json:"id_token"`
+	IDTokenCamel          string                 `json:"idToken"`
+	AccountID             string                 `json:"account_id"`
+	ChatGPTAccountID      string                 `json:"chatgpt_account_id"`
+	Email                 string                 `json:"email"`
+	Name                  string                 `json:"name"`
+	PlanType              string                 `json:"plan_type"`
+	PlanTypeCamel         string                 `json:"planType"`
+	User                  jsonAccountUser        `json:"user"`
+	Account               jsonAccountAccount     `json:"account"`
+	Expired               importJSONScalarString `json:"expired"`
+	ExpiresAt             importJSONScalarString `json:"expires_at"`
+	Expires               importJSONScalarString `json:"expires"`
+	Codex7DUsedPercent    importJSONScalarString `json:"codex_7d_used_percent"`
+	Codex7DResetAt        string                 `json:"codex_7d_reset_at"`
+	Codex5HUsedPercent    importJSONScalarString `json:"codex_5h_used_percent"`
+	Codex5HResetAt        string                 `json:"codex_5h_reset_at"`
+	Codex5HUsageUpdatedAt string                 `json:"codex_5h_usage_updated_at"`
+	CodexUsageUpdatedAt   string                 `json:"codex_usage_updated_at"`
+}
+
+type jsonAccountUser struct {
+	Email string `json:"email"`
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+}
+
+type jsonAccountAccount struct {
+	PlanType      string `json:"plan_type"`
+	PlanTypeCamel string `json:"planType"`
+	ID            string `json:"id"`
+}
+
+type sub2apiImportPayload struct {
+	Accounts []sub2apiAccountEntry `json:"accounts"`
+}
+
+type sub2apiAccountEntry struct {
+	Name        string                    `json:"name"`
+	Credentials sub2apiAccountCredentials `json:"credentials"`
+}
+
+type sub2apiAccountCredentials struct {
+	AuthMode              string                 `json:"auth_mode"`
+	AgentIdentity         *jsonAgentIdentityNode `json:"agent_identity"`
+	AgentRuntimeID        string                 `json:"agent_runtime_id"`
+	AgentPrivateKey       string                 `json:"agent_private_key"`
+	AgentTaskID           string                 `json:"task_id"`
+	ChatGPTUserID         string                 `json:"chatgpt_user_id"`
+	AgentFedRAMP          bool                   `json:"chatgpt_account_is_fedramp"`
+	RefreshToken          string                 `json:"refresh_token"`
+	SessionToken          string                 `json:"session_token"`
+	SessionTokenCamel     string                 `json:"sessionToken"`
+	AccessToken           string                 `json:"access_token"`
+	AccessTokenCamel      string                 `json:"accessToken"`
+	IDToken               string                 `json:"id_token"`
+	IDTokenCamel          string                 `json:"idToken"`
+	AccountID             string                 `json:"account_id"`
+	ChatGPTAccountID      string                 `json:"chatgpt_account_id"`
+	Email                 string                 `json:"email"`
+	PlanType              string                 `json:"plan_type"`
+	PlanTypeCamel         string                 `json:"planType"`
+	User                  jsonAccountUser        `json:"user"`
+	Account               jsonAccountAccount     `json:"account"`
+	ExpiresAt             importJSONScalarString `json:"expires_at"`
+	Expired               importJSONScalarString `json:"expired"`
+	Expires               importJSONScalarString `json:"expires"`
+	Codex7DUsedPercent    importJSONScalarString `json:"codex_7d_used_percent"`
+	Codex7DResetAt        string                 `json:"codex_7d_reset_at"`
+	Codex5HUsedPercent    importJSONScalarString `json:"codex_5h_used_percent"`
+	Codex5HResetAt        string                 `json:"codex_5h_reset_at"`
+	Codex5HUsageUpdatedAt string                 `json:"codex_5h_usage_updated_at"`
+	CodexUsageUpdatedAt   string                 `json:"codex_usage_updated_at"`
+}
+
+type importJSONScalarString string
+
+func (v *importJSONScalarString) UnmarshalJSON(data []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+
+	var raw interface{}
+	if err := decoder.Decode(&raw); err != nil {
+		return err
+	}
+
+	switch value := raw.(type) {
+	case string:
+		*v = importJSONScalarString(strings.TrimSpace(value))
+	case json.Number:
+		*v = importJSONScalarString(value.String())
+	case bool:
+		*v = importJSONScalarString(strconv.FormatBool(value))
+	default:
+		*v = ""
+	}
+
+	return nil
+}
+
+func (v importJSONScalarString) String() string {
+	return strings.TrimSpace(string(v))
+}
+
+var utf8BOM = []byte{0xef, 0xbb, 0xbf}
+
+func trimUTF8BOM(data []byte) []byte {
+	return bytes.TrimPrefix(data, utf8BOM)
+}
+
+// parseImportJSONTokens 同时兼容现有扁平 JSON 和 Sub2Api 顶层对象。
+func parseImportJSONTokens(data []byte) ([]importToken, error) {
+	data = trimUTF8BOM(data)
+	if !json.Valid(data) {
+		return nil, fmt.Errorf("invalid import json")
+	}
+
+	if tokens := parseFlatJSONImportTokens(data); len(tokens) > 0 {
+		return tokens, nil
+	}
+
+	if tokens := parseSub2APIJSONImportTokens(data); len(tokens) > 0 {
+		return tokens, nil
+	}
+
+	return nil, nil
+}
+
+func parseFlatJSONImportTokens(data []byte) []importToken {
+	var entries []jsonAccountEntry
+	if err := json.Unmarshal(data, &entries); err == nil {
+		return jsonAccountEntriesToTokens(entries)
+	}
+
+	var single jsonAccountEntry
+	if err := json.Unmarshal(data, &single); err == nil {
+		return jsonAccountEntriesToTokens([]jsonAccountEntry{single})
+	}
+
+	return nil
+}
+
+func jsonAccountEntriesToTokens(entries []jsonAccountEntry) []importToken {
+	tokens := make([]importToken, 0, len(entries))
+	for _, entry := range entries {
+		rt := strings.TrimSpace(entry.RefreshToken)
+		st := firstNonEmpty(entry.SessionToken, entry.SessionTokenCamel)
+		at := firstNonEmpty(entry.AccessToken, entry.AccessTokenCamel)
+		idTok := firstNonEmpty(entry.IDToken, entry.IDTokenCamel)
+		email := firstNonEmpty(entry.Email, entry.User.Email)
+		name := firstNonEmpty(entry.Name, entry.User.Name, email)
+		planType := firstNonEmpty(entry.PlanType, entry.PlanTypeCamel, entry.Account.PlanType, entry.Account.PlanTypeCamel)
+		accID := firstNonEmpty(entry.AccountID, entry.User.ID, entry.Account.ID)
+		expiresAt := firstNonEmpty(entry.ExpiresAt.String(), entry.Expired.String(), entry.Expires.String())
+
+		// Agent Identity 条目：无 RT/ST/AT，单独识别。子对象缺失时回退到
+		// 平铺在条目根上的 Agent Identity 字段（sub2api / codex2api 导出形态）。
+		agentNode := entry.AgentIdentity
+		if agentNode == nil {
+			agentNode = agentIdentityNodeFromFlatCredentials(entry.AuthMode, entry.AgentRuntimeID, entry.AgentPrivateKey, entry.AgentTaskID, accID, entry.ChatGPTUserID, email, planType, entry.AgentFedRAMP)
+		}
+		if tok, ok := agentIdentityImportTokenFromNode(agentNode, name); ok {
+			tokens = append(tokens, tok)
+			continue
+		}
+
+		if rt != "" || st != "" || at != "" {
+			tokens = append(tokens, importToken{
+				refreshToken:          rt,
+				sessionToken:          st,
+				accessToken:           at,
+				name:                  name,
+				email:                 email,
+				idToken:               idTok,
+				accountID:             strings.TrimSpace(entry.AccountID),
+				chatgptAccountID:      firstNonEmpty(entry.ChatGPTAccountID, accID),
+				planType:              planType,
+				expiresAt:             expiresAt,
+				codex7DUsedPercent:    strings.TrimSpace(entry.Codex7DUsedPercent.String()),
+				codex7DResetAt:        strings.TrimSpace(entry.Codex7DResetAt),
+				codex5HUsedPercent:    strings.TrimSpace(entry.Codex5HUsedPercent.String()),
+				codex5HResetAt:        strings.TrimSpace(entry.Codex5HResetAt),
+				codex5HUsageUpdatedAt: strings.TrimSpace(entry.Codex5HUsageUpdatedAt),
+				codexUsageUpdatedAt:   strings.TrimSpace(entry.CodexUsageUpdatedAt),
+			})
+		}
+	}
+	return tokens
+}
+
+func parseSub2APIJSONImportTokens(data []byte) []importToken {
+	var payload sub2apiImportPayload
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return nil
+	}
+
+	tokens := make([]importToken, 0, len(payload.Accounts))
+	for _, account := range payload.Accounts {
+		c := account.Credentials
+		rt := strings.TrimSpace(c.RefreshToken)
+		st := firstNonEmpty(c.SessionToken, c.SessionTokenCamel)
+		at := firstNonEmpty(c.AccessToken, c.AccessTokenCamel)
+		idTok := firstNonEmpty(c.IDToken, c.IDTokenCamel)
+		name := firstNonEmpty(account.Name, c.User.Name)
+		email := firstNonEmpty(c.Email, c.User.Email)
+
+		if name == "" {
+			name = email
+		}
+		planType := firstNonEmpty(c.PlanType, c.PlanTypeCamel, c.Account.PlanType, c.Account.PlanTypeCamel)
+		accID := firstNonEmpty(c.AccountID, c.User.ID, c.Account.ID)
+		expiresAt := firstNonEmpty(c.ExpiresAt.String(), c.Expired.String(), c.Expires.String())
+
+		// Agent Identity 条目：无 RT/ST/AT，单独识别。子对象缺失时回退到
+		// 平铺在 credentials 里的 Agent Identity 字段（sub2api 导出形态）。
+		agentNode := c.AgentIdentity
+		if agentNode == nil {
+			agentNode = agentIdentityNodeFromFlatCredentials(c.AuthMode, c.AgentRuntimeID, c.AgentPrivateKey, c.AgentTaskID, accID, c.ChatGPTUserID, email, planType, c.AgentFedRAMP)
+		}
+		if tok, ok := agentIdentityImportTokenFromNode(agentNode, name); ok {
+			tokens = append(tokens, tok)
+			continue
+		}
+
+		if rt != "" || st != "" || at != "" {
+			tokens = append(tokens, importToken{
+				refreshToken:          rt,
+				sessionToken:          st,
+				accessToken:           at,
+				name:                  name,
+				email:                 email,
+				idToken:               idTok,
+				accountID:             strings.TrimSpace(c.AccountID),
+				chatgptAccountID:      firstNonEmpty(c.ChatGPTAccountID, accID),
+				planType:              planType,
+				expiresAt:             expiresAt,
+				codex7DUsedPercent:    strings.TrimSpace(c.Codex7DUsedPercent.String()),
+				codex7DResetAt:        strings.TrimSpace(c.Codex7DResetAt),
+				codex5HUsedPercent:    strings.TrimSpace(c.Codex5HUsedPercent.String()),
+				codex5HResetAt:        strings.TrimSpace(c.Codex5HResetAt),
+				codex5HUsageUpdatedAt: strings.TrimSpace(c.Codex5HUsageUpdatedAt),
+				codexUsageUpdatedAt:   strings.TrimSpace(c.CodexUsageUpdatedAt),
+			})
+		}
+	}
+
+	return tokens
+}
+
+func importTokenCredentialIdentity(t importToken) string {
+	switch {
+	case t.refreshToken != "":
+		return "rt:" + t.refreshToken
+	case t.sessionToken != "":
+		return "st:" + t.sessionToken
+	case t.accessToken != "":
+		return "at:" + t.accessToken
+	default:
+		return ""
+	}
+}
+
+func importCredentialFingerprint(refreshToken, sessionToken, accessToken string) string {
+	return strings.TrimSpace(refreshToken) + "\x00" + strings.TrimSpace(sessionToken) + "\x00" + strings.TrimSpace(accessToken)
+}
+
+func importTokenCredentialFingerprint(t importToken, conflicts map[string]bool) string {
+	seed := importTokenSeed(t, conflicts)
+	return importCredentialFingerprint(seed.refreshToken, seed.sessionToken, seed.accessToken)
+}
+
+func importAccountCredentialFingerprint(row *database.AccountRow) string {
+	if row == nil {
+		return ""
+	}
+	return importCredentialFingerprint(
+		row.GetCredential("refresh_token"),
+		row.GetCredential("session_token"),
+		row.GetCredential("access_token"),
+	)
+}
+
+func conflictingImportChatGPTIDs(tokens []importToken) map[string]bool {
+	identitiesByID := make(map[string]map[string]struct{})
+	for _, t := range tokens {
+		id := strings.TrimSpace(t.chatgptAccountID)
+		if id == "" {
+			continue
+		}
+		identity := importTokenCredentialIdentity(t)
+		if identity == "" {
+			continue
+		}
+		identities := identitiesByID[id]
+		if identities == nil {
+			identities = make(map[string]struct{}, 1)
+			identitiesByID[id] = identities
+		}
+		identities[identity] = struct{}{}
+	}
+
+	conflicts := make(map[string]bool)
+	for id, identities := range identitiesByID {
+		if len(identities) > 1 {
+			conflicts[id] = true
+		}
+	}
+	return conflicts
+}
+
+func reliableImportChatGPTID(t importToken, conflicts map[string]bool) string {
+	id := strings.TrimSpace(t.chatgptAccountID)
+	if id == "" || conflicts[id] {
+		return ""
+	}
+	return id
+}
+
+func importStoredAccountID(t importToken, conflicts map[string]bool) string {
+	if strings.TrimSpace(t.accountID) != "" {
+		return strings.TrimSpace(t.accountID)
+	}
+	return reliableImportChatGPTID(t, conflicts)
+}
+
+func importTokenSeed(t importToken, conflicts map[string]bool) tokenCredentialSeed {
+	return normalizeTokenCredentialSeed(tokenCredentialSeed{
+		refreshToken:          t.refreshToken,
+		sessionToken:          t.sessionToken,
+		accessToken:           t.accessToken,
+		idToken:               t.idToken,
+		accountID:             importStoredAccountID(t, conflicts),
+		email:                 t.email,
+		planType:              t.planType,
+		expiresAtRaw:          t.expiresAt,
+		codex7DUsedPercent:    t.codex7DUsedPercent,
+		codex7DResetAt:        t.codex7DResetAt,
+		codex5HUsedPercent:    t.codex5HUsedPercent,
+		codex5HResetAt:        t.codex5HResetAt,
+		codex5HUsageUpdatedAt: t.codex5HUsageUpdatedAt,
+		codexUsageUpdatedAt:   t.codexUsageUpdatedAt,
+	})
+}
+
+func importTokenOAuthIdentityKey(t importToken, conflicts map[string]bool) string {
+	seed := importTokenSeed(t, conflicts)
+	email := strings.ToLower(strings.TrimSpace(seed.email))
+	workspaceID := strings.TrimSpace(seed.workspaceID)
+	if email == "" || workspaceID == "" {
+		return ""
+	}
+	return email + "\x00" + workspaceID
+}
+
+// ImportAccounts 批量导入账号（支持 TXT / JSON）
+func (h *Handler) ImportAccounts(c *gin.Context) {
+	format := c.DefaultPostForm("format", "txt")
+	proxyURL := c.PostForm("proxy_url")
+	allowDuplicate := parseBoolForm(c.PostForm("allow_duplicate"))
+	customHeaders, err := parseCustomHeadersForm(c.PostForm("custom_headers"))
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	// 分组校验放在解析文件之前：分组 ID 打错时一个账号都不该被导入。
+	groupCtx, groupCancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	groupIDs, err := h.resolveImportGroupIDsForm(groupCtx, c.PostForm(importGroupIDsField))
+	groupCancel()
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	c.Set(importGroupIDsContextKey, groupIDs)
+
+	switch format {
+	case "json":
+		h.importAccountsJSON(c, proxyURL, allowDuplicate, customHeaders)
+	case "json_at":
+		h.importAccountsJSONPreferAT(c, proxyURL, allowDuplicate, customHeaders)
+	case "at_txt":
+		h.importAccountsATTXT(c, proxyURL, allowDuplicate, customHeaders)
+	default:
+		h.importAccountsTXT(c, proxyURL, allowDuplicate, customHeaders)
+	}
+}
+
+// parseBoolForm 解析表单中的布尔开关（1/true/yes/on 视为真）。
+func parseBoolForm(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "y", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseCustomHeadersForm(raw string) (map[string]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	var headers map[string]string
+	if err := json.Unmarshal([]byte(trimmed), &headers); err != nil {
+		return nil, fmt.Errorf("custom_headers 必须是 JSON 对象")
+	}
+	return normalizeCustomHeaders(headers)
+}
+
+type uploadedImportFile struct {
+	name string
+	data []byte
+}
+
+func readUploadedImportFiles(c *gin.Context) ([]uploadedImportFile, error) {
+	if err := c.Request.ParseMultipartForm(32 << 20); err != nil {
+		return nil, fmt.Errorf("解析表单失败")
+	}
+
+	files := c.Request.MultipartForm.File["file"]
+	if len(files) == 0 {
+		return nil, fmt.Errorf("请上传文件（字段名: file）")
+	}
+
+	result := make([]uploadedImportFile, 0, len(files))
+	for _, fh := range files {
+		if err := validateImportFileSize(fh); err != nil {
+			return nil, err
+		}
+
+		f, err := fh.Open()
+		if err != nil {
+			return nil, fmt.Errorf("打开文件 %s 失败", fh.Filename)
+		}
+		data, readErr := io.ReadAll(f)
+		closeErr := f.Close()
+		if readErr != nil {
+			return nil, fmt.Errorf("读取文件 %s 失败", fh.Filename)
+		}
+		if closeErr != nil {
+			return nil, fmt.Errorf("关闭文件 %s 失败", fh.Filename)
+		}
+
+		result = append(result, uploadedImportFile{name: fh.Filename, data: data})
+	}
+	return result, nil
+}
+
+func importTokensFromTextFiles(files []uploadedImportFile, makeToken func(string) importToken) []importToken {
+	seen := make(map[string]bool)
+	var tokens []importToken
+	for _, file := range files {
+		lines := strings.Split(string(trimUTF8BOM(file.data)), "\n")
+		for _, line := range lines {
+			t := strings.TrimSpace(line)
+			if t != "" && !seen[t] {
+				seen[t] = true
+				tokens = append(tokens, makeToken(t))
+			}
+		}
+	}
+	return tokens
+}
+
+// importAccountsTXT 通过 TXT 文件导入（每行一个 RT）
+func (h *Handler) importAccountsTXT(c *gin.Context, proxyURL string, allowDuplicate bool, customHeaders ...map[string]string) {
+	files, err := readUploadedImportFiles(c)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	tokens := importTokensFromTextFiles(files, func(token string) importToken {
+		return importToken{refreshToken: token}
+	})
+	if len(tokens) == 0 {
+		writeError(c, http.StatusBadRequest, "文件中未找到有效的 Refresh Token")
+		return
+	}
+
+	h.importAccountsCommon(c, tokens, proxyURL, allowDuplicate, firstCustomHeaders(customHeaders))
+}
+
+// importAccountsJSON 通过 JSON 文件导入（兼容 CLIProxyAPI 凭证格式）
+func (h *Handler) importAccountsJSON(c *gin.Context, proxyURL string, allowDuplicate bool, customHeaders ...map[string]string) {
+	if err := c.Request.ParseMultipartForm(32 << 20); err != nil {
+		writeError(c, http.StatusBadRequest, "解析表单失败")
+		return
+	}
+
+	files := c.Request.MultipartForm.File["file"]
+	if len(files) == 0 {
+		writeError(c, http.StatusBadRequest, "请上传至少一个 JSON 文件")
+		return
+	}
+
+	var allTokens []importToken
+
+	for _, fh := range files {
+		if err := validateImportFileSize(fh); err != nil {
+			writeError(c, http.StatusBadRequest, err.Error())
+			return
+		}
+
+		f, err := fh.Open()
+		if err != nil {
+			writeError(c, http.StatusBadRequest, fmt.Sprintf("打开文件 %s 失败", fh.Filename))
+			return
+		}
+		data, err := io.ReadAll(f)
+		f.Close()
+		if err != nil {
+			writeError(c, http.StatusBadRequest, fmt.Sprintf("读取文件 %s 失败", fh.Filename))
+			return
+		}
+
+		tokens, err := parseImportJSONTokens(data)
+		if err != nil {
+			writeError(c, http.StatusBadRequest, fmt.Sprintf("文件 %s 不是有效的 JSON 格式", fh.Filename))
+			return
+		}
+
+		allTokens = append(allTokens, tokens...)
+	}
+
+	if len(allTokens) == 0 {
+		writeError(c, http.StatusBadRequest, "JSON 文件中未找到有效的 refresh_token 或 access_token")
+		return
+	}
+
+	h.importAccountsCommon(c, allTokens, proxyURL, allowDuplicate, firstCustomHeaders(customHeaders))
+}
+
+// importAccountsJSONPreferAT 通过 JSON 文件导入，但只信任 access_token，
+// 用于一些导出工具中 refresh_token / session_token 是占位/重复值的场景。
+func (h *Handler) importAccountsJSONPreferAT(c *gin.Context, proxyURL string, allowDuplicate bool, customHeaders ...map[string]string) {
+	if err := c.Request.ParseMultipartForm(32 << 20); err != nil {
+		writeError(c, http.StatusBadRequest, "解析表单失败")
+		return
+	}
+
+	files := c.Request.MultipartForm.File["file"]
+	if len(files) == 0 {
+		writeError(c, http.StatusBadRequest, "请上传至少一个 JSON 文件")
+		return
+	}
+
+	var allTokens []importToken
+
+	for _, fh := range files {
+		if err := validateImportFileSize(fh); err != nil {
+			writeError(c, http.StatusBadRequest, err.Error())
+			return
+		}
+
+		f, err := fh.Open()
+		if err != nil {
+			writeError(c, http.StatusBadRequest, fmt.Sprintf("打开文件 %s 失败", fh.Filename))
+			return
+		}
+		data, err := io.ReadAll(f)
+		f.Close()
+		if err != nil {
+			writeError(c, http.StatusBadRequest, fmt.Sprintf("读取文件 %s 失败", fh.Filename))
+			return
+		}
+
+		tokens, err := parseImportJSONTokens(data)
+		if err != nil {
+			writeError(c, http.StatusBadRequest, fmt.Sprintf("文件 %s 不是有效的 JSON 格式", fh.Filename))
+			return
+		}
+
+		for _, t := range tokens {
+			if strings.TrimSpace(t.accessToken) == "" {
+				continue
+			}
+			t.refreshToken = ""
+			t.sessionToken = ""
+			allTokens = append(allTokens, t)
+		}
+	}
+
+	if len(allTokens) == 0 {
+		writeError(c, http.StatusBadRequest, "JSON 文件中未找到有效的 access_token")
+		return
+	}
+
+	h.importAccountsCommon(c, allTokens, proxyURL, allowDuplicate, firstCustomHeaders(customHeaders))
+}
+
+func firstCustomHeaders(headers []map[string]string) map[string]string {
+	if len(headers) == 0 {
+		return nil
+	}
+	return headers[0]
+}
+
+// importEvent SSE 导入进度事件
+type importEvent struct {
+	Type      string `json:"type"` // progress | complete
+	Current   int    `json:"current"`
+	Total     int    `json:"total"`
+	Success   int    `json:"success"`
+	Updated   int    `json:"updated"`
+	Duplicate int    `json:"duplicate"`
+	Failed    int    `json:"failed"`
+	// Warning 用于「账号已入库、但收尾动作出了问题」这类必须告知却不该当成失败的情况，
+	// 例如导入成功但分组绑定失败。空值时序列化省略，老前端不受影响。
+	Warning string `json:"warning,omitempty"`
+}
+
+func sendImportEvent(c *gin.Context, e importEvent) {
+	sendSSEJSON(c, e)
+}
+
+func setupSSE(c *gin.Context) {
+	c.Header("Content-Type", "text/event-stream")
+	c.Header("Cache-Control", "no-cache")
+	c.Header("Connection", "keep-alive")
+	c.Header("X-Accel-Buffering", "no")
+	c.Writer.Flush()
+}
+
+func sendSSEJSON(c *gin.Context, event any) bool {
+	data, err := json.Marshal(event)
+	if err != nil {
+		log.Printf("序列化 SSE 事件失败: %v", err)
+		return false
+	}
+	if _, err := fmt.Fprintf(c.Writer, "data: %s\n\n", data); err != nil {
+		log.Printf("写入 SSE 事件失败: %v", err)
+		return false
+	}
+	c.Writer.Flush()
+	return true
+}
+
+// importAccountsCommon 公共的去重、并发插入、SSE 进度推送逻辑（支持 RT 和 AT-only 混合导入）
+func (h *Handler) importAccountsCommon(c *gin.Context, tokens []importToken, proxyURL string, allowDuplicate bool, customHeaders ...map[string]string) {
+	importCustomHeaders := firstCustomHeaders(customHeaders)
+
+	// Agent Identity 条目单独处理（无 RT/ST/AT，按 runtime_id 去重、动态签名），
+	// 从常规 token 流里拆出，计数在收尾时并入总响应。
+	var agentTokens, regularTokens []importToken
+	for _, t := range tokens {
+		if t.isAgentIdentity() {
+			agentTokens = append(agentTokens, t)
+		} else {
+			regularTokens = append(regularTokens, t)
+		}
+	}
+	agentSuccess, agentDuplicate, agentFailed := 0, 0, 0
+	var agentCreatedIDs []int64
+	if len(agentTokens) > 0 {
+		agentCtx, agentCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		agentSuccess, agentDuplicate, agentFailed, agentCreatedIDs = h.importAgentIdentityTokens(agentCtx, agentTokens, proxyURL, allowDuplicate)
+		agentCancel()
+		log.Printf("导入: Agent Identity 条目 %d 个（新增 %d，跳过 %d，失败 %d）", len(agentTokens), agentSuccess, agentDuplicate, agentFailed)
+	}
+	tokens = regularTokens
+	// 文件内去重：
+	// 1) 当 JWT 可解析出 email + workspace_id 时，以它作为 OAuth 身份键；
+	//    同身份同 RT/ST/AT 折叠，同身份不同 RT/ST/AT 整组跳过，避免任选一个覆盖。
+	// 2) 没有 OAuth 身份时，退回到 RT / ST / AT 顺序去重（兼容旧导出格式）。
+	// 3) 同一份文件内若出现"同一个 RT 对应多个不同 chatgpt_account_id"，
+	//    会被全部保留为独立账号；数据库层面 refresh_token 没有 UNIQUE 约束，因此安全。
+	conflictingChatGPTIDs := conflictingImportChatGPTIDs(tokens)
+	type oauthIdentityImportState struct {
+		count        int
+		fingerprints map[string]struct{}
+	}
+	oauthIdentityStates := make(map[string]*oauthIdentityImportState)
+	for _, t := range tokens {
+		oauthIdentity := importTokenOAuthIdentityKey(t, conflictingChatGPTIDs)
+		if oauthIdentity == "" {
+			continue
+		}
+		state := oauthIdentityStates[oauthIdentity]
+		if state == nil {
+			state = &oauthIdentityImportState{fingerprints: make(map[string]struct{}, 1)}
+			oauthIdentityStates[oauthIdentity] = state
+		}
+		state.count++
+		state.fingerprints[importTokenCredentialFingerprint(t, conflictingChatGPTIDs)] = struct{}{}
+	}
+
+	seenOAuthIdentity := make(map[string]bool)
+	seenRT := make(map[string]bool)
+	seenST := make(map[string]bool)
+	seenAT := make(map[string]bool)
+	var unique []importToken
+	ambiguousOAuthIdentityCount := 0
+	for _, t := range tokens {
+		oauthIdentity := importTokenOAuthIdentityKey(t, conflictingChatGPTIDs)
+		if oauthIdentity != "" {
+			state := oauthIdentityStates[oauthIdentity]
+			if state != nil && len(state.fingerprints) > 1 {
+				if !seenOAuthIdentity[oauthIdentity] {
+					ambiguousOAuthIdentityCount += state.count
+					seenOAuthIdentity[oauthIdentity] = true
+				}
+				continue
+			}
+			if seenOAuthIdentity[oauthIdentity] {
+				continue
+			}
+			seenOAuthIdentity[oauthIdentity] = true
+			if t.refreshToken != "" {
+				seenRT[t.refreshToken] = true
+			}
+			if t.sessionToken != "" {
+				seenST[t.sessionToken] = true
+			}
+			if t.accessToken != "" {
+				seenAT[t.accessToken] = true
+			}
+			unique = append(unique, t)
+			continue
+		}
+		if t.refreshToken != "" {
+			if !seenRT[t.refreshToken] {
+				seenRT[t.refreshToken] = true
+				unique = append(unique, t)
+			}
+			if t.sessionToken != "" {
+				seenST[t.sessionToken] = true
+			}
+			if t.accessToken != "" {
+				seenAT[t.accessToken] = true
+			}
+		} else if t.sessionToken != "" {
+			if !seenST[t.sessionToken] {
+				seenST[t.sessionToken] = true
+				unique = append(unique, t)
+			}
+			if t.accessToken != "" {
+				seenAT[t.accessToken] = true
+			}
+		} else if t.accessToken != "" {
+			if !seenAT[t.accessToken] {
+				seenAT[t.accessToken] = true
+				unique = append(unique, t)
+			}
+		}
+	}
+
+	// 数据库去重（独立短超时）
+	dedupeCtx, dedupeCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer dedupeCancel()
+
+	fileDuplicateCount := len(tokens) - len(unique) - ambiguousOAuthIdentityCount
+	if fileDuplicateCount < 0 {
+		fileDuplicateCount = 0
+	}
+	log.Printf("导入解析: 文件内 %d 条, 去重后 %d 条（%d 条文件内重复，%d 条 OAuth 身份冲突跳过）", len(tokens), len(unique), fileDuplicateCount, ambiguousOAuthIdentityCount)
+
+	var newTokens []importToken
+	duplicateCount := ambiguousOAuthIdentityCount
+
+	if allowDuplicate {
+		knownCount := 0
+		for _, t := range tokens {
+			if importTokenOAuthIdentityKey(t, conflictingChatGPTIDs) == "" {
+				newTokens = append(newTokens, t)
+			} else {
+				knownCount++
+			}
+		}
+		knownUniqueCount := 0
+		for _, t := range unique {
+			if importTokenOAuthIdentityKey(t, conflictingChatGPTIDs) != "" {
+				knownUniqueCount++
+				seed := importTokenSeed(t, conflictingChatGPTIDs)
+				if duplicateID, err := h.findOAuthIdentityDuplicate(dedupeCtx, seed, 0); err != nil {
+					log.Printf("查询已有 OAuth 身份失败: %v", err)
+				} else if duplicateID > 0 {
+					row, err := h.db.GetAccountByID(dedupeCtx, duplicateID)
+					if err != nil {
+						log.Printf("查询已有 OAuth 账号 %d 失败: %v", duplicateID, err)
+					} else if importAccountCredentialFingerprint(row) == importTokenCredentialFingerprint(t, conflictingChatGPTIDs) {
+						duplicateCount++
+						continue
+					}
+				}
+				newTokens = append(newTokens, t)
+			}
+		}
+		duplicateCount += knownCount - knownUniqueCount - ambiguousOAuthIdentityCount
+	} else {
+		existingRTs, err := h.db.GetAllRefreshTokens(dedupeCtx)
+		if err != nil {
+			log.Printf("查询已有 RT 失败: %v", err)
+			existingRTs = make(map[string]bool)
+		}
+
+		// 存在 AT-only token 时额外查询已有 AT
+		hasAT := len(seenAT) > 0
+		var existingATs map[string]bool
+		if hasAT {
+			existingATs, err = h.db.GetAllAccessTokens(dedupeCtx)
+			if err != nil {
+				log.Printf("查询已有 AT 失败: %v", err)
+				existingATs = make(map[string]bool)
+			}
+		}
+		hasST := len(seenST) > 0
+		var existingSTs map[string]bool
+		if hasST {
+			existingSTs, err = h.db.GetAllSessionTokens(dedupeCtx)
+			if err != nil {
+				log.Printf("查询已有 ST 失败: %v", err)
+				existingSTs = make(map[string]bool)
+			}
+		}
+
+		for _, t := range unique {
+			oauthIdentity := importTokenOAuthIdentityKey(t, conflictingChatGPTIDs)
+			if oauthIdentity != "" {
+				seed := importTokenSeed(t, conflictingChatGPTIDs)
+				if duplicateID, err := h.findOAuthIdentityDuplicate(dedupeCtx, seed, 0); err != nil {
+					log.Printf("查询已有 OAuth 身份失败: %v", err)
+				} else if duplicateID > 0 {
+					row, err := h.db.GetAccountByID(dedupeCtx, duplicateID)
+					if err != nil {
+						log.Printf("查询已有 OAuth 账号 %d 失败: %v", duplicateID, err)
+					} else if importAccountCredentialFingerprint(row) == importTokenCredentialFingerprint(t, conflictingChatGPTIDs) {
+						duplicateCount++
+						continue
+					}
+				}
+				newTokens = append(newTokens, t)
+				continue
+			}
+			switch {
+			case t.refreshToken != "":
+				if existingRTs[t.refreshToken] {
+					duplicateCount++
+				} else if t.sessionToken != "" && existingSTs[t.sessionToken] {
+					duplicateCount++
+				} else if t.accessToken != "" && existingATs[t.accessToken] {
+					duplicateCount++
+				} else {
+					newTokens = append(newTokens, t)
+				}
+			case t.sessionToken != "":
+				if existingSTs[t.sessionToken] {
+					duplicateCount++
+				} else if t.accessToken != "" && existingATs[t.accessToken] {
+					duplicateCount++
+				} else {
+					newTokens = append(newTokens, t)
+				}
+			case t.accessToken != "":
+				if existingATs[t.accessToken] {
+					duplicateCount++
+				} else {
+					newTokens = append(newTokens, t)
+				}
+			}
+		}
+	}
+
+	total := len(unique) + ambiguousOAuthIdentityCount + len(agentTokens)
+	if allowDuplicate {
+		total = len(tokens) + len(agentTokens)
+	}
+	duplicateCount += agentDuplicate
+
+	log.Printf("导入去重: 总计 %d 条, 数据库已存在 %d 条, 待导入 %d 条", total, duplicateCount, len(newTokens))
+
+	if len(newTokens) == 0 {
+		// 无常规 token 待导入（可能是纯 Agent Identity 文件）；反映 agent 计数。
+		if err := h.bindImportedAccountGroups(c.Request.Context(), agentCreatedIDs, importGroupIDsFromContext(c)); err != nil {
+			log.Printf("导入: Agent Identity 账号分组绑定失败: %v", err)
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"message":   fmt.Sprintf("导入完成：新增 %d 个，跳过 %d 个，失败 %d 个", agentSuccess, duplicateCount, agentFailed),
+			"success":   agentSuccess,
+			"duplicate": duplicateCount,
+			"failed":    agentFailed,
+			"total":     total,
+		})
+		return
+	}
+
+	// 切换到 SSE 流式响应
+	setupSSE(c)
+
+	var successCount int64
+	var updatedCount int64
+	var failCount int64
+	var current int64
+	// 本次真正新建的账号，收尾时统一绑分组（命中已有账号的分组不动）。
+	createdIDs := &importedAccountIDs{}
+	sem := make(chan struct{}, 20) // 并发插入上限
+	var wg sync.WaitGroup
+
+	// 进度推送 goroutine：定时发送，避免每条都写造成 IO 瓶颈
+	done := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(200 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				cur := int(atomic.LoadInt64(&current))
+				suc := int(atomic.LoadInt64(&successCount))
+				upd := int(atomic.LoadInt64(&updatedCount))
+				fai := int(atomic.LoadInt64(&failCount))
+				sendImportEvent(c, importEvent{
+					Type: "progress", Current: cur + duplicateCount, Total: total,
+					Success: suc, Updated: upd, Duplicate: duplicateCount, Failed: fai,
+				})
+			case <-done:
+				return
+			}
+		}
+	}()
+
+	for i, t := range newTokens {
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(idx int, tok importToken) {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			name := tok.name
+
+			seed := importTokenSeed(tok, conflictingChatGPTIDs)
+			seed.allowDuplicate = allowDuplicate
+			seed.customHeaders = cloneCustomHeaders(importCustomHeaders)
+			importSource := "import"
+			if tok.accessToken != "" && tok.refreshToken == "" {
+				importSource = "import_at"
+			}
+			if seed.email != "" && seed.workspaceID != "" {
+				if name == "" {
+					if importSource == "import_at" {
+						name = fmt.Sprintf("at-import-%d", idx+1)
+					} else {
+						name = fmt.Sprintf("import-%d", idx+1)
+					}
+				}
+
+				upsertCtx, upsertCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				id, updated, err := h.upsertOAuthIdentityAccount(upsertCtx, name, proxyURL, seed, importSource)
+				upsertCancel()
+				if err != nil {
+					log.Printf("导入账号 %d/%d 更新或写入失败: %v", idx+1, len(newTokens), err)
+					atomic.AddInt64(&failCount, 1)
+					atomic.AddInt64(&current, 1)
+					return
+				}
+
+				if updated {
+					// 已有账号只更新凭证，不计入"新增"，分组也保持原样。
+					atomic.AddInt64(&updatedCount, 1)
+				} else {
+					atomic.AddInt64(&successCount, 1)
+					createdIDs.add(id)
+				}
+				atomic.AddInt64(&current, 1)
+				if h.store != nil {
+					if acc := h.store.FindByID(id); acc != nil {
+						h.applyImportedAccountUsageState(acc, importSource)
+						if acc.GetAccessToken() == "" && !h.store.GetLazyMode() {
+							h.startDBBackgroundTask(func(ctx context.Context) {
+								h.refreshImportedAccountAndProbe(ctx, id, importSource+"_refresh")
+							})
+						}
+					}
+				}
+				return
+			}
+
+			if tok.accessToken != "" && tok.refreshToken == "" {
+				// AT-only 导入路径
+				if name == "" {
+					name = fmt.Sprintf("at-import-%d", idx+1)
+				}
+
+				insertCtx, insertCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				id, err := h.db.InsertATAccount(insertCtx, name, tok.accessToken, proxyURL)
+				insertCancel()
+
+				if err != nil {
+					log.Printf("导入 AT 账号 %d/%d 失败: %v", idx+1, len(newTokens), err)
+					atomic.AddInt64(&failCount, 1)
+					atomic.AddInt64(&current, 1)
+					return
+				}
+
+				atomic.AddInt64(&successCount, 1)
+				createdIDs.add(id)
+				atomic.AddInt64(&current, 1)
+				h.db.InsertAccountEventAsync(id, "added", "import_at")
+
+				newAcc := accountFromCredentialSeed(id, proxyURL, seed)
+				if len(tokenCredentialMap(seed)) > 0 {
+					credCtx, credCancel := context.WithTimeout(context.Background(), 3*time.Second)
+					_ = h.db.UpdateCredentials(credCtx, id, tokenCredentialMap(seed))
+					credCancel()
+				}
+				h.store.AddAccount(newAcc)
+				h.applyImportedAccountUsageState(newAcc, "import_at")
+				if newAcc.GetAccessToken() != "" {
+					h.triggerImportedAccountUsageProbe(id, "import_at")
+				}
+			} else {
+				// RT 导入路径；如果导入文件里同时带 AT，则先沿用它，后台调度到期前再刷新。
+				if name == "" {
+					name = fmt.Sprintf("import-%d", idx+1)
+				}
+
+				insertCtx, insertCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				var id int64
+				var err error
+				if tok.refreshToken != "" {
+					id, err = h.db.InsertAccount(insertCtx, name, tok.refreshToken, proxyURL)
+				} else {
+					id, err = h.db.InsertAccountWithCredentials(insertCtx, name, tokenCredentialMap(seed), proxyURL)
+				}
+				insertCancel()
+
+				if err != nil {
+					log.Printf("导入账号 %d/%d 失败: %v", idx+1, len(newTokens), err)
+					atomic.AddInt64(&failCount, 1)
+					atomic.AddInt64(&current, 1)
+					return
+				}
+
+				atomic.AddInt64(&successCount, 1)
+				createdIDs.add(id)
+				atomic.AddInt64(&current, 1)
+				h.db.InsertAccountEventAsync(id, "added", "import")
+
+				if len(tokenCredentialMap(seed)) > 0 {
+					credCtx, credCancel := context.WithTimeout(context.Background(), 3*time.Second)
+					if err := h.db.UpdateCredentials(credCtx, id, tokenCredentialMap(seed)); err != nil {
+						log.Printf("导入账号 %d 更新 token 信息失败: %v", id, err)
+					}
+					credCancel()
+				}
+				newAcc := accountFromCredentialSeed(id, proxyURL, seed)
+				h.store.AddAccount(newAcc)
+				h.applyImportedAccountUsageState(newAcc, "import")
+
+				if newAcc.GetAccessToken() != "" {
+					h.triggerImportedAccountUsageProbe(id, "import")
+				} else if !h.store.GetLazyMode() {
+					// 后台异步刷新，不阻塞导入流程；刷新成功后立即做 wham 用量采样。
+					h.startDBBackgroundTask(func(ctx context.Context) {
+						h.refreshImportedAccountAndProbe(ctx, id, "import_refresh")
+					})
+				}
+			}
+		}(i, t)
+	}
+
+	wg.Wait()
+	close(done)
+
+	// 发送完成事件（并入 Agent Identity 计数）
+	suc := int(atomic.LoadInt64(&successCount)) + agentSuccess
+	upd := int(atomic.LoadInt64(&updatedCount))
+	fai := int(atomic.LoadInt64(&failCount)) + agentFailed
+	// 分组绑定要在 complete 之前完成：前端收到 complete 就会刷新列表，
+	// 晚一步绑定会让人以为没生效。Agent Identity 条目一起绑，避免同一次导入
+	// 只有一半账号进了分组。
+	newAccountIDs := append(createdIDs.snapshot(), agentCreatedIDs...)
+	if err := h.bindImportedAccountGroups(c.Request.Context(), newAccountIDs, importGroupIDsFromContext(c)); err != nil {
+		sendImportEvent(c, importEvent{
+			Type: "progress", Current: total, Total: total,
+			Success: suc, Updated: upd, Duplicate: duplicateCount, Failed: fai,
+			Warning: "账号已导入，但分组绑定失败: " + err.Error(),
+		})
+	}
+	sendImportEvent(c, importEvent{
+		Type: "complete", Current: total, Total: total,
+		Success: suc, Updated: upd, Duplicate: duplicateCount, Failed: fai,
+	})
+
+	log.Printf("导入完成: success=%d, updated=%d, duplicate=%d, failed=%d, total=%d", suc, upd, duplicateCount, fai, total)
+}
+
+// importAccountsATTXT 通过 TXT 文件导入 AT-only 账号（每行一个 Access Token）
+func (h *Handler) importAccountsATTXT(c *gin.Context, proxyURL string, allowDuplicate bool, customHeaders ...map[string]string) {
+	files, err := readUploadedImportFiles(c)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	tokens := importTokensFromTextFiles(files, func(token string) importToken {
+		return importToken{accessToken: token}
+	})
+	if len(tokens) == 0 {
+		writeError(c, http.StatusBadRequest, "文件中未找到有效的 Access Token")
+		return
+	}
+
+	h.importAccountsCommon(c, tokens, proxyURL, allowDuplicate, firstCustomHeaders(customHeaders))
+}
+
+// GetAccountUsage 查询单个账号的用量统计
+func (h *Handler) GetAccountUsage(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "无效的账号 ID")
+		return
+	}
+	days := 30
+	if raw := strings.TrimSpace(c.Query("days")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 0 || parsed > 3650 {
+			writeError(c, http.StatusBadRequest, "days 参数无效，需要 0-3650 的整数")
+			return
+		}
+		days = parsed
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+	defer cancel()
+
+	detail, err := h.db.GetAccountUsageStats(ctx, id, days)
+	if err != nil {
+		writeInternalError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, detail)
+}
+
+// RefreshAccountUsage 同步刷新单个账号的用量快照（优先走零成本的 wham 端点），
+// 完成后返回该账号最新的 5h/7d 用量字段，供前端用量列即时更新进度条。
+// POST /api/admin/accounts/:id/usage/refresh
+func (h *Handler) RefreshAccountUsage(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "无效的账号 ID")
+		return
+	}
+
+	account := h.store.FindByID(id)
+	if account == nil {
+		writeError(c, http.StatusNotFound, "账号不在运行时池中")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
+	defer cancel()
+
+	if err := h.ProbeUsageSnapshot(ctx, account); err != nil {
+		writeError(c, http.StatusBadGateway, fmt.Sprintf("刷新用量失败: %s", err.Error()))
+		return
+	}
+
+	resp := gin.H{"refreshed": true}
+	if pct, ok := account.GetUsagePercent5h(); ok {
+		resp["usage_percent_5h"] = pct
+	}
+	if pct, ok := account.GetUsagePercent7d(); ok {
+		resp["usage_percent_7d"] = pct
+	}
+	if t := account.GetReset5hAt(); !t.IsZero() {
+		resp["reset_5h_at"] = t.Format(time.RFC3339)
+	}
+	if t := account.GetReset7dAt(); !t.IsZero() {
+		resp["reset_7d_at"] = t.Format(time.RFC3339)
+	}
+	c.JSON(http.StatusOK, resp)
+}
+
+type batchAccountIDsRequest struct {
+	IDs []int64 `json:"ids"`
+}
+
+type batchUpdateAccountsReq struct {
+	updateAccountSchedulerReq
+	IDs     []int64 `json:"ids"`
+	Enabled *bool   `json:"enabled"`
+	Locked  *bool   `json:"locked"`
+}
+
+// DeleteAccount 删除账号
+func (h *Handler) DeleteAccount(c *gin.Context) {
+	idStr := c.Param("id")
+	id, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "无效的账号 ID")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	// 软删除：保留账号数据与事件记录，但从运行时池和 active 列表中移除。
+	if err := h.deleteAccountByID(ctx, id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(c, http.StatusNotFound, "账号不存在")
+			return
+		}
+		writeError(c, http.StatusInternalServerError, "删除失败: "+err.Error())
+		return
+	}
+
+	writeMessage(c, http.StatusOK, "账号已删除")
+}
+
+func (h *Handler) deleteAccountByID(ctx context.Context, id int64) error {
+	if err := h.db.SoftDeleteAccount(ctx, id); err != nil {
+		return err
+	}
+	h.store.RemoveAccount(id)
+	h.db.InsertAccountEventAsync(id, "deleted", "manual")
+	return nil
+}
+
+type recycleBinAccountResponse struct {
+	ID                 int64    `json:"id"`
+	Name               string   `json:"name"`
+	Email              string   `json:"email"`
+	PlanType           string   `json:"plan_type"`
+	ATOnly             bool     `json:"at_only"`
+	AccessTokenType    string   `json:"access_token_type,omitempty"`
+	OpenAIResponsesAPI bool     `json:"openai_responses_api"`
+	BaseURL            string   `json:"base_url,omitempty"`
+	Models             []string `json:"models,omitempty"`
+	CreatedAt          string   `json:"created_at"`
+	DeletedAt          string   `json:"deleted_at,omitempty"`
+	LastTestStatus     string   `json:"last_test_status,omitempty"`
+	LastTestAt         string   `json:"last_test_at,omitempty"`
+}
+
+// ListRecycleBinAccounts 获取回收站账号列表
+// GET /api/admin/accounts/recycle-bin
+func (h *Handler) ListRecycleBinAccounts(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	rows, err := h.db.ListDeleted(ctx)
+	if err != nil {
+		writeInternalError(c, err)
+		return
+	}
+
+	accounts := make([]recycleBinAccountResponse, 0, len(rows))
+	for _, row := range rows {
+		isOpenAIResponsesAccount := strings.EqualFold(strings.TrimSpace(row.GetCredential("upstream_type")), auth.UpstreamOpenAIResponses)
+		email := row.GetCredential("email")
+		baseURL := row.GetCredential("base_url")
+		if isOpenAIResponsesAccount && email == "" {
+			email = baseURL
+		}
+		planType := row.GetCredential("plan_type")
+		if isOpenAIResponsesAccount && planType == "" {
+			planType = "api"
+		}
+		resp := recycleBinAccountResponse{
+			ID:                 row.ID,
+			Name:               row.Name,
+			Email:              email,
+			PlanType:           planType,
+			ATOnly:             !isOpenAIResponsesAccount && row.GetCredential("refresh_token") == "" && row.GetCredential("access_token") != "",
+			AccessTokenType:    accountAccessTokenType(row),
+			OpenAIResponsesAPI: isOpenAIResponsesAccount,
+			BaseURL:            baseURL,
+			Models:             row.GetCredentialStringSlice("models"),
+			CreatedAt:          row.CreatedAt.Format(time.RFC3339),
+			LastTestStatus:     row.GetCredential("recycle_last_test_status"),
+			LastTestAt:         row.GetCredential("recycle_last_test_at"),
+		}
+		if row.DeletedAt.Valid {
+			resp.DeletedAt = row.DeletedAt.Time.Format(time.RFC3339)
+		} else if !row.UpdatedAt.IsZero() {
+			// 旧数据可能没有 deleted_at；软删除会刷新 updated_at，用它兜底。
+			resp.DeletedAt = row.UpdatedAt.Format(time.RFC3339)
+		}
+		accounts = append(accounts, resp)
+	}
+	c.JSON(http.StatusOK, gin.H{"accounts": accounts})
+}
+
+// RestoreAccount 将回收站中的账号恢复到账号池
+// POST /api/admin/accounts/:id/restore
+func (h *Handler) RestoreAccount(c *gin.Context) {
+	idStr := c.Param("id")
+	id, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "无效的账号 ID")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	if err := h.restoreAccountByID(ctx, id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(c, http.StatusNotFound, "回收站中不存在该账号")
+			return
+		}
+		if errors.Is(err, errDuplicateOAuthIdentity) {
+			writeError(c, http.StatusConflict, "恢复失败: "+err.Error())
+			return
+		}
+		writeError(c, http.StatusInternalServerError, "恢复失败: "+err.Error())
+		return
+	}
+	writeMessage(c, http.StatusOK, "账号已恢复")
+}
+
+// restoreAccountByID 将回收站账号恢复为 active 并重新加入运行时池。
+func (h *Handler) restoreAccountByID(ctx context.Context, id int64) error {
+	row, err := h.db.GetAccountByIDIncludingDeleted(ctx, id)
+	if err != nil {
+		return err
+	}
+	seed := tokenCredentialSeedFromAccountRow(row)
+	if seed.email != "" && seed.workspaceID != "" {
+		h.mergeDuplicateMu.Lock()
+		defer h.mergeDuplicateMu.Unlock()
+		if duplicateID, err := h.findOAuthIdentityDuplicate(ctx, seed, id); err != nil {
+			return err
+		} else if duplicateID > 0 {
+			return fmt.Errorf("%w: 已存在相同 OAuth 账号 (id=%d)，请先删除正常账号或清理回收站账号", errDuplicateOAuthIdentity, duplicateID)
+		}
+		if row.GetCredential("workspace_id") != seed.workspaceID {
+			if err := h.db.UpdateCredentials(ctx, id, map[string]interface{}{"workspace_id": seed.workspaceID}); err != nil {
+				return err
+			}
+		}
+	}
+
+	if err := h.db.RestoreAccount(ctx, id); err != nil {
+		return err
+	}
+	if h.store != nil {
+		if err := h.store.LoadAccountByID(ctx, id); err != nil {
+			log.Printf("恢复账号 %d 后加载运行时失败: %v", id, err)
+			return fmt.Errorf("恢复账号后加载运行时失败: %w", err)
+		}
+	}
+	h.db.InsertAccountEventAsync(id, "restored", "recycle_bin")
+	return nil
+}
+
+func tokenCredentialSeedFromAccountRow(row *database.AccountRow) tokenCredentialSeed {
+	if row == nil {
+		return tokenCredentialSeed{}
+	}
+	return normalizeTokenCredentialSeed(tokenCredentialSeed{
+		refreshToken:          row.GetCredential("refresh_token"),
+		sessionToken:          row.GetCredential("session_token"),
+		accessToken:           row.GetCredential("access_token"),
+		accessTokenType:       row.GetCredential("access_token_type"),
+		idToken:               row.GetCredential("id_token"),
+		accountID:             firstNonEmpty(row.GetCredential("account_id"), row.GetCredential("chatgpt_account_id")),
+		workspaceID:           row.GetCredential("workspace_id"),
+		email:                 row.GetCredential("email"),
+		planType:              row.GetCredential("plan_type"),
+		expiresAtRaw:          row.GetCredential("expires_at"),
+		codex7DUsedPercent:    row.GetCredential("codex_7d_used_percent"),
+		codex7DResetAt:        row.GetCredential("codex_7d_reset_at"),
+		codex5HUsedPercent:    row.GetCredential("codex_5h_used_percent"),
+		codex5HResetAt:        row.GetCredential("codex_5h_reset_at"),
+		codex5HUsageUpdatedAt: row.GetCredential("codex_5h_usage_updated_at"),
+		codexUsageUpdatedAt:   row.GetCredential("codex_usage_updated_at"),
+	})
+}
+
+// PurgeAccount 从回收站彻底删除账号（物理删除）
+// DELETE /api/admin/accounts/:id/purge
+func (h *Handler) PurgeAccount(c *gin.Context) {
+	idStr := c.Param("id")
+	id, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "无效的账号 ID")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	if err := h.db.PurgeAccount(ctx, id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(c, http.StatusNotFound, "回收站中不存在该账号")
+			return
+		}
+		writeError(c, http.StatusInternalServerError, "彻底删除失败: "+err.Error())
+		return
+	}
+	h.store.RemoveAccount(id)
+	security.SecurityAuditLog("ACCOUNT_PURGED", fmt.Sprintf("account_id=%d ip=%s", id, c.ClientIP()))
+	writeMessage(c, http.StatusOK, "账号已彻底删除")
+}
+
+// emptyRecycleBinConfirmToken 清空回收站的确认令牌；调用方必须在请求体中
+// 显式携带，防止误调用或脚本一键清空导致账号被不可逆地物理删除。
+const emptyRecycleBinConfirmToken = "EMPTY-RECYCLE-BIN"
+
+// EmptyRecycleBin 清空回收站
+// DELETE /api/admin/accounts/recycle-bin
+// 请求体必须携带 {"confirm":"EMPTY-RECYCLE-BIN"}，否则拒绝执行。
+func (h *Handler) EmptyRecycleBin(c *gin.Context) {
+	var req struct {
+		Confirm string `json:"confirm"`
+	}
+	if c.Request.Body != nil && c.Request.ContentLength != 0 {
+		if err := c.ShouldBindJSON(&req); err != nil {
+			writeError(c, http.StatusBadRequest, "请求格式错误")
+			return
+		}
+	}
+	if strings.TrimSpace(req.Confirm) != emptyRecycleBinConfirmToken {
+		writeError(c, http.StatusBadRequest, `清空回收站需要确认：请求体需携带 confirm="EMPTY-RECYCLE-BIN"`)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
+	defer cancel()
+
+	purged, err := h.db.PurgeDeletedAccounts(ctx)
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, "清空回收站失败: "+err.Error())
+		return
+	}
+	security.SecurityAuditLog("RECYCLE_BIN_EMPTIED", fmt.Sprintf("purged=%d ip=%s", purged, c.ClientIP()))
+	c.JSON(http.StatusOK, gin.H{"message": "回收站已清空", "purged": purged})
+}
+
+// BatchDeleteAccounts 批量删除账号；stream=true 时以 SSE 返回实时进度。
+// POST /api/admin/accounts/batch-delete
+func (h *Handler) BatchDeleteAccounts(c *gin.Context) {
+	var req batchAccountIDsRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	ids := uniqueAccountIDs(req.IDs)
+	if len(ids) == 0 {
+		writeError(c, http.StatusBadRequest, "请提供要删除的账号 ID 列表")
+		return
+	}
+
+	if strings.EqualFold(c.Query("stream"), "true") {
+		h.streamBatchDeleteAccounts(c, ids)
+		return
+	}
+
+	success, fail := h.runBatchDeleteAccounts(c.Request.Context(), ids, nil)
+	c.JSON(http.StatusOK, gin.H{
+		"message": fmt.Sprintf("已删除 %d 个账号，失败 %d 个", success, fail),
+		"deleted": success,
+		"success": success,
+		"failed":  fail,
+	})
+}
+
+func uniqueAccountIDs(ids []int64) []int64 {
+	seen := make(map[int64]struct{}, len(ids))
+	result := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		result = append(result, id)
+	}
+	return result
+}
+
+func (h *Handler) streamBatchDeleteAccounts(c *gin.Context, ids []int64) {
+	setupSSE(c)
+	total := len(ids)
+	sendSSEJSON(c, batchOperationEvent{Type: "start", Action: "batch_delete", Total: total})
+	if total == 0 {
+		sendSSEJSON(c, batchOperationEvent{Type: "complete", Action: "batch_delete"})
+		return
+	}
+
+	success, fail := h.runBatchDeleteAccounts(c.Request.Context(), ids, func(event batchOperationEvent) {
+		sendSSEJSON(c, event)
+	})
+	sendSSEJSON(c, batchOperationEvent{
+		Type:    "complete",
+		Action:  "batch_delete",
+		Current: total,
+		Total:   total,
+		Success: success,
+		Failed:  fail,
+		Deleted: success,
+	})
+}
+
+func (h *Handler) runBatchDeleteAccounts(ctx context.Context, ids []int64, onProgress func(batchOperationEvent)) (int64, int64) {
+	total := len(ids)
+	var success int64
+	var fail int64
+
+	for i, id := range ids {
+		if ctx.Err() != nil {
+			fail += int64(total - i)
+			break
+		}
+
+		err := h.deleteAccountByID(ctx, id)
+		event := batchOperationEvent{
+			Type:      "progress",
+			Action:    "batch_delete",
+			Current:   i + 1,
+			Total:     total,
+			AccountID: id,
+		}
+		if err != nil {
+			fail++
+			event.Error = err.Error()
+			if errors.Is(err, sql.ErrNoRows) {
+				event.Error = "账号不存在"
+			}
+		} else {
+			success++
+			event.Deleted = success
+			event.Message = "账号已删除"
+		}
+		event.Success = success
+		event.Failed = fail
+		if onProgress != nil {
+			onProgress(event)
+		}
+	}
+
+	return success, fail
+}
+
+// BatchUpdateAccounts 批量更新账号启用、锁定和调度元信息。
+// POST /api/admin/accounts/batch-update
+func (h *Handler) BatchUpdateAccounts(c *gin.Context) {
+	var req batchUpdateAccountsReq
+	decoder := json.NewDecoder(c.Request.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil {
+		writeError(c, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+
+	ids := uniqueAccountIDs(req.IDs)
+	if len(ids) == 0 {
+		writeError(c, http.StatusBadRequest, "请提供要更新的账号 ID 列表")
+		return
+	}
+
+	schedulerUpdate, err := parseAccountSchedulerUpdate(req.updateAccountSchedulerReq)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	enabled := optionalBoolFromPtr(req.Enabled)
+	locked := optionalBoolFromPtr(req.Locked)
+	if !enabled.Set && !locked.Set && !schedulerUpdate.hasChanges() {
+		writeError(c, http.StatusBadRequest, "请提供要更新的字段")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+	defer cancel()
+
+	if schedulerUpdate.AllowedAPIKeyIDs.Set {
+		missingAPIKeyIDs, err := h.findMissingAPIKeyIDs(ctx, schedulerUpdate.AllowedAPIKeyIDs.Values)
+		if err != nil {
+			writeError(c, http.StatusInternalServerError, "校验 API Key 失败: "+err.Error())
+			return
+		}
+		if len(missingAPIKeyIDs) > 0 {
+			values := make([]string, 0, len(missingAPIKeyIDs))
+			for _, value := range missingAPIKeyIDs {
+				values = append(values, strconv.FormatInt(value, 10))
+			}
+			writeError(c, http.StatusBadRequest, "allowed_api_key_ids 包含不存在的 API Key ID: "+strings.Join(values, ", "))
+			return
+		}
+	}
+	if schedulerUpdate.GroupIDs.Set {
+		missingGroupIDs, err := h.db.VerifyAccountGroupIDs(ctx, schedulerUpdate.GroupIDs.Values)
+		if err != nil {
+			writeError(c, http.StatusInternalServerError, "校验账号分组失败: "+err.Error())
+			return
+		}
+		if len(missingGroupIDs) > 0 {
+			values := make([]string, 0, len(missingGroupIDs))
+			for _, value := range missingGroupIDs {
+				values = append(values, strconv.FormatInt(value, 10))
+			}
+			writeError(c, http.StatusBadRequest, "group_ids 包含不存在的分组 ID: "+strings.Join(values, ", "))
+			return
+		}
+	}
+
+	updatedIDs, err := h.db.BatchUpdateAccountMetadata(ctx, ids, database.BatchAccountMetadataUpdate{
+		Enabled:                 enabled,
+		Locked:                  locked,
+		ScoreBiasOverride:       schedulerUpdate.ScoreBiasOverride,
+		BaseConcurrencyOverride: schedulerUpdate.BaseConcurrencyOverride,
+		SkipWarmTier:            schedulerUpdate.SkipWarmTier,
+		AllowedAPIKeyIDs:        schedulerUpdate.AllowedAPIKeyIDs,
+		Tags:                    database.OptionalStringSlice{Set: schedulerUpdate.Tags.Set, Values: schedulerUpdate.Tags.Values},
+		GroupIDs:                schedulerUpdate.GroupIDs,
+		ProxyURL:                schedulerUpdate.ProxyURL,
+		CredentialUpdates:       schedulerUpdate.CredentialUpdates,
+	})
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, "批量更新账号失败: "+err.Error())
+		return
+	}
+
+	if h.store != nil {
+		for _, id := range updatedIDs {
+			if enabled.Set {
+				h.store.ApplyAccountEnabled(id, enabled.Value)
+			}
+			if locked.Set {
+				if acc := h.store.FindByID(id); acc != nil {
+					if locked.Value {
+						atomic.StoreInt32(&acc.Locked, 1)
+					} else {
+						atomic.StoreInt32(&acc.Locked, 0)
+					}
+				}
+			}
+			h.applyAccountSchedulerRuntimeUpdate(id, schedulerUpdate)
+		}
+	}
+
+	success := int64(len(updatedIDs))
+	failed := int64(len(ids)) - success
+	c.JSON(http.StatusOK, gin.H{
+		"message": fmt.Sprintf("已更新 %d 个账号，失败 %d 个", success, failed),
+		"success": success,
+		"failed":  failed,
+	})
+}
+
+// RefreshAccount 手动刷新账号 AT
+func (h *Handler) RefreshAccount(c *gin.Context) {
+	idStr := c.Param("id")
+	id, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "无效的账号 ID")
+		return
+	}
+
+	if err := h.refreshAccountByID(c.Request.Context(), id); err != nil {
+		if strings.Contains(err.Error(), "不存在") {
+			writeError(c, http.StatusNotFound, err.Error())
+			return
+		}
+		writeError(c, http.StatusInternalServerError, "刷新失败: "+err.Error())
+		return
+	}
+
+	writeMessage(c, http.StatusOK, "账号刷新成功")
+}
+
+// BatchRefreshAccounts 批量刷新账号 AT；stream=true 时以 SSE 返回实时进度。
+// POST /api/admin/accounts/batch-refresh
+func (h *Handler) BatchRefreshAccounts(c *gin.Context) {
+	var req batchAccountIDsRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	ids := uniqueAccountIDs(req.IDs)
+	if len(ids) == 0 {
+		writeError(c, http.StatusBadRequest, "请提供要刷新的账号 ID 列表")
+		return
+	}
+
+	if strings.EqualFold(c.Query("stream"), "true") {
+		h.streamBatchRefreshAccounts(c, ids)
+		return
+	}
+
+	success, fail := h.runBatchRefreshAccounts(c.Request.Context(), ids, nil)
+	c.JSON(http.StatusOK, gin.H{
+		"message": fmt.Sprintf("已刷新 %d 个账号，失败 %d 个", success, fail),
+		"success": success,
+		"failed":  fail,
+	})
+}
+
+func (h *Handler) refreshAccountByID(ctx context.Context, id int64) error {
+	refreshCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	refreshFn := h.refreshAccount
+	if refreshFn == nil {
+		refreshFn = h.refreshSingleAccount
+	}
+	if err := refreshFn(refreshCtx, id); err != nil {
+		return err
+	}
+
+	// 刷新成功后顺带做一次零成本 wham 用量探针，从服务端权威数据同步订阅到期时间与用量。
+	// 续费后 access/id token 里的 chatgpt_subscription_active_until 不一定立即更新（会滞后），
+	// 仅靠 token 刷新会让"有效期"长期停留在旧值；wham/usage 返回的是服务端当前订阅到期时间。
+	// （issue #300）
+	if probe := h.usageProbeFunc(); probe != nil && h.store != nil {
+		if acc := h.store.FindByID(id); acc != nil {
+			probeCtx, probeCancel := context.WithTimeout(ctx, 15*time.Second)
+			if err := probe(probeCtx, acc); err != nil {
+				log.Printf("[账号 %d] 刷新后用量/订阅到期探针失败（忽略）: %v", id, err)
+			}
+			probeCancel()
+		}
+	}
+	return nil
+}
+
+func (h *Handler) streamBatchRefreshAccounts(c *gin.Context, ids []int64) {
+	setupSSE(c)
+	total := len(ids)
+	sendSSEJSON(c, batchOperationEvent{Type: "start", Action: "batch_refresh", Total: total})
+	if total == 0 {
+		sendSSEJSON(c, batchOperationEvent{Type: "complete", Action: "batch_refresh"})
+		return
+	}
+
+	events := make(chan batchOperationEvent, len(ids)+1)
+	ctx := c.Request.Context()
+	go func() {
+		success, fail := h.runBatchRefreshAccounts(ctx, ids, func(event batchOperationEvent) {
+			select {
+			case events <- event:
+			case <-ctx.Done():
+			}
+		})
+		select {
+		case events <- batchOperationEvent{
+			Type:    "complete",
+			Action:  "batch_refresh",
+			Current: total,
+			Total:   total,
+			Success: success,
+			Failed:  fail,
+		}:
+		case <-ctx.Done():
+		}
+		close(events)
+	}()
+
+	for event := range events {
+		sendSSEJSON(c, event)
+	}
+}
+
+func (h *Handler) runBatchRefreshAccounts(ctx context.Context, ids []int64, onProgress func(batchOperationEvent)) (int64, int64) {
+	total := len(ids)
+	var (
+		success   int64
+		fail      int64
+		completed int64
+		wg        sync.WaitGroup
+		sem       = make(chan struct{}, accountRefreshBatchConcurrency)
+	)
+
+	for _, id := range ids {
+		id := id
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				atomic.AddInt64(&fail, 1)
+				emitBatchRefreshProgress(onProgress, id, total, &completed, &success, &fail, "刷新已取消", true)
+				return
+			}
+			defer func() { <-sem }()
+
+			if err := h.refreshAccountByID(ctx, id); err != nil {
+				atomic.AddInt64(&fail, 1)
+				emitBatchRefreshProgress(onProgress, id, total, &completed, &success, &fail, err.Error(), true)
+				return
+			}
+
+			atomic.AddInt64(&success, 1)
+			emitBatchRefreshProgress(onProgress, id, total, &completed, &success, &fail, "账号刷新成功", false)
+		}()
+	}
+
+	wg.Wait()
+	return atomic.LoadInt64(&success), atomic.LoadInt64(&fail)
+}
+
+func emitBatchRefreshProgress(
+	onProgress func(batchOperationEvent),
+	accountID int64,
+	total int,
+	completedCount *int64,
+	successCount *int64,
+	failedCount *int64,
+	message string,
+	failed bool,
+) {
+	if onProgress == nil {
+		return
+	}
+	current := int(atomic.AddInt64(completedCount, 1))
+	event := batchOperationEvent{
+		Type:       "progress",
+		Action:     "batch_refresh",
+		Status:     "success",
+		HTTPStatus: http.StatusOK,
+		Current:    current,
+		Total:      total,
+		Success:    atomic.LoadInt64(successCount),
+		Failed:     atomic.LoadInt64(failedCount),
+		AccountID:  accountID,
+		Message:    message,
+	}
+	if failed {
+		event.Status = "failed"
+		event.HTTPStatus = batchOperationHTTPStatus(event.Status, message)
+		event.Error = message
+	}
+	onProgress(event)
+}
+
+// ToggleAccountEnabled 切换账号是否参与调度选择
+func (h *Handler) ToggleAccountEnabled(c *gin.Context) {
+	idStr := c.Param("id")
+	id, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "无效的账号 ID")
+		return
+	}
+
+	var req struct {
+		Enabled *bool `json:"enabled" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || req.Enabled == nil {
+		writeError(c, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
+	defer cancel()
+
+	if err := h.db.SetAccountEnabled(ctx, id, *req.Enabled); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(c, http.StatusNotFound, "账号不存在")
+			return
+		}
+		writeError(c, http.StatusInternalServerError, "更新启用状态失败: "+err.Error())
+		return
+	}
+
+	// 若启用一个尚未进入运行时池的账号（如自助门户提交的待审核账号），ApplyAccountEnabled
+	// 因找不到运行时对象返回 false；此时按需加载进调度池，使「批准」立即生效（issue #393）。
+	if !h.store.ApplyAccountEnabled(id, *req.Enabled) && *req.Enabled {
+		if err := h.store.LoadAccountByID(ctx, id); err != nil {
+			log.Printf("启用账号 %d 后加载进调度池失败: %v", id, err)
+		}
+	}
+
+	if *req.Enabled {
+		writeMessage(c, http.StatusOK, "账号已启用")
+	} else {
+		writeMessage(c, http.StatusOK, "账号已禁用")
+	}
+}
+
+// UpdateAccountNote 更新账号备注（通用标识字段）。
+func (h *Handler) UpdateAccountNote(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "无效的账号 ID")
+		return
+	}
+	var req struct {
+		Note string `json:"note"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	note := security.SanitizeInput(strings.TrimSpace(req.Note))
+	if utf8.RuneCountInString(note) > 500 {
+		writeError(c, http.StatusBadRequest, "备注长度不能超过 500 字符")
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
+	defer cancel()
+	if err := h.db.UpdateAccountNote(ctx, id, note); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(c, http.StatusNotFound, "账号不存在")
+			return
+		}
+		writeError(c, http.StatusInternalServerError, "更新备注失败: "+err.Error())
+		return
+	}
+	writeMessage(c, http.StatusOK, "备注已更新")
+}
+
+// ToggleAccountLock 切换账号的锁定状态
+func (h *Handler) ToggleAccountLock(c *gin.Context) {
+	idStr := c.Param("id")
+	id, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "无效的账号 ID")
+		return
+	}
+
+	var req struct {
+		Locked bool `json:"locked"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
+	defer cancel()
+
+	if err := h.db.SetAccountLocked(ctx, id, req.Locked); err != nil {
+		writeError(c, http.StatusInternalServerError, "更新锁定状态失败: "+err.Error())
+		return
+	}
+
+	// 同步更新内存中的状态
+	if acc := h.store.FindByID(id); acc != nil {
+		if req.Locked {
+			atomic.StoreInt32(&acc.Locked, 1)
+		} else {
+			atomic.StoreInt32(&acc.Locked, 0)
+		}
+	}
+
+	if req.Locked {
+		writeMessage(c, http.StatusOK, "账号已锁定")
+	} else {
+		writeMessage(c, http.StatusOK, "账号已解锁")
+	}
+}
+
+// ResetAccountStatus 重置单个账号状态为正常
+func (h *Handler) ResetAccountStatus(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "无效的账号 ID")
+		return
+	}
+
+	acc := h.store.FindByID(id)
+	if acc == nil {
+		writeError(c, http.StatusNotFound, "账号不在运行时池中")
+		return
+	}
+
+	h.store.ClearCooldown(acc)
+	acc.ClearUsageCache()
+	h.syncAccountPlanAfterReset(c.Request.Context(), acc)
+	writeMessage(c, http.StatusOK, "账号状态已重置")
+}
+
+// BatchResetStatus 批量重置账号状态为正常
+func (h *Handler) BatchResetStatus(c *gin.Context) {
+	var req struct {
+		IDs []int64 `json:"ids"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || len(req.IDs) == 0 {
+		writeError(c, http.StatusBadRequest, "请提供要重置的账号 ID 列表")
+		return
+	}
+
+	success := 0
+	fail := 0
+	for _, id := range req.IDs {
+		acc := h.store.FindByID(id)
+		if acc == nil {
+			fail++
+			continue
+		}
+		h.store.ClearCooldown(acc)
+		acc.ClearUsageCache()
+		h.syncAccountPlanAfterReset(c.Request.Context(), acc)
+		success++
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message": fmt.Sprintf("已重置 %d 个账号状态", success),
+		"success": success,
+		"failed":  fail,
+	})
+}
+
+func (h *Handler) syncAccountPlanAfterReset(_ context.Context, acc *auth.Account) {
+	if h == nil || h.syncAccountPlanOnReset == nil || acc == nil {
+		return
+	}
+	h.startDBBackgroundTask(func(parent context.Context) {
+		ctx, cancel := context.WithTimeout(parent, 15*time.Second)
+		defer cancel()
+		if err := h.syncAccountPlanOnReset(ctx, acc); err != nil {
+			log.Printf("[账号 %d] 重置后同步 Codex plan type 失败: %v", acc.DBID, err)
+		}
+	})
+}
+
+func (h *Handler) syncSingleAccountPlanOnReset(ctx context.Context, acc *auth.Account) error {
+	if h == nil || h.store == nil || acc == nil || acc.IsRelayStyle() || acc.GetAccessToken() == "" {
+		return nil
+	}
+	model, err := h.connectionTestModelForAccount(ctx, acc, "")
+	if err != nil {
+		return err
+	}
+	resp, err := proxy.ExecuteRequest(ctx, acc, buildConnectionTestPayload(h.store, model), "", h.store.ResolveProxyForAccount(acc), "", nil, nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	proxy.SyncCodexUsageState(h.store, acc, resp)
+	return nil
+}
+
+func (h *Handler) refreshSingleAccount(ctx context.Context, id int64) error {
+	if h == nil || h.store == nil {
+		return fmt.Errorf("账号池未初始化")
+	}
+	return h.store.RefreshSingle(ctx, id)
+}
+
+// ==================== Health ====================
+
+// GetHealth 系统健康检查（扩展版）
+func (h *Handler) GetHealth(c *gin.Context) {
+	c.JSON(http.StatusOK, healthResponse{
+		Status:    "ok",
+		Available: h.store.AvailableCount(),
+		Total:     h.store.AccountCount(),
+	})
+}
+
+// ==================== Usage ====================
+
+// GetUsageStats 获取使用统计。
+// 支持可选 query 参数 start/end (RFC3339);未传时回落"今日"行为。
+func (h *Handler) GetUsageStats(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	rangeStart, rangeEnd, err := parseUsageStatsRange(c.Query("start"), c.Query("end"))
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	stats, err := h.getUsageStatsCached(ctx, rangeStart, rangeEnd, parseUsageChannel(c))
+	if err != nil {
+		writeInternalError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, stats)
+}
+
+// parseUsageStatsRange 解析 /usage/stats 的可选 start/end query。
+// 任一为空则当作零值由调用方决定回退行为(默认"今日");两者都填则要求均合法。
+func parseUsageStatsRange(startStr, endStr string) (time.Time, time.Time, error) {
+	startStr = strings.TrimSpace(startStr)
+	endStr = strings.TrimSpace(endStr)
+	var start, end time.Time
+	if startStr != "" {
+		t, err := time.Parse(time.RFC3339, startStr)
+		if err != nil {
+			return time.Time{}, time.Time{}, fmt.Errorf("start 参数格式错误，需要 RFC3339")
+		}
+		start = t
+	}
+	if endStr != "" {
+		t, err := time.Parse(time.RFC3339, endStr)
+		if err != nil {
+			return time.Time{}, time.Time{}, fmt.Errorf("end 参数格式错误，需要 RFC3339")
+		}
+		end = t
+	}
+	if !start.IsZero() && !end.IsZero() && !end.After(start) {
+		return time.Time{}, time.Time{}, fmt.Errorf("end 必须晚于 start")
+	}
+	return start, end, nil
+}
+
+// GetAPIKeyTokenStats 返回按 API Key 聚合的 token 用量列表（issue #162）。
+// 支持可选 query 参数 start/end (RFC3339)；缺省回落到"今日"。
+// 不分页/不限条数：前端做排序、搜索、分页。
+func (h *Handler) GetAPIKeyTokenStats(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 8*time.Second)
+	defer cancel()
+
+	rangeStart, rangeEnd, err := parseUsageStatsRange(c.Query("start"), c.Query("end"))
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	items, err := h.db.ListAPIKeyTokenStats(ctx, rangeStart, rangeEnd)
+	if err != nil {
+		writeInternalError(c, err)
+		return
+	}
+	if items == nil {
+		items = []database.APIKeyTokenStat{}
+	}
+	c.JSON(http.StatusOK, gin.H{"items": items})
+}
+
+// GetAPIKeyAccountStats 返回单个 API Key 按上游账号拆分的用量（账号明细"按 Key 分解"的转置视图）。
+// 支持可选 query 参数 start/end (RFC3339)；缺省回落到"今日"。
+// GET /api/admin/usage/api-keys/:id/accounts
+func (h *Handler) GetAPIKeyAccountStats(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "无效的 API Key ID")
+		return
+	}
+
+	rangeStart, rangeEnd, err := parseUsageStatsRange(c.Query("start"), c.Query("end"))
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 8*time.Second)
+	defer cancel()
+
+	items, err := h.db.ListAPIKeyAccountStats(ctx, id, rangeStart, rangeEnd)
+	if err != nil {
+		writeInternalError(c, err)
+		return
+	}
+	if items == nil {
+		items = []database.APIKeyAccountStat{}
+	}
+	c.JSON(http.StatusOK, gin.H{"items": items})
+}
+
+// GetChartData 返回图表聚合数据（服务端分桶 + 内存缓存）
+func (h *Handler) GetChartData(c *gin.Context) {
+	startStr := c.Query("start")
+	endStr := c.Query("end")
+	bucketStr := c.DefaultQuery("bucket_minutes", "5")
+
+	startTime, e1 := time.Parse(time.RFC3339, startStr)
+	endTime, e2 := time.Parse(time.RFC3339, endStr)
+	if e1 != nil || e2 != nil {
+		writeError(c, http.StatusBadRequest, "start/end 参数格式错误，需要 RFC3339 格式")
+		return
+	}
+	bucketMinutes, _ := strconv.Atoi(bucketStr)
+	if bucketMinutes < 1 {
+		bucketMinutes = 5
+	}
+
+	channel := parseUsageChannel(c)
+
+	// 检查内存缓存（10秒 TTL）
+	cacheKey := fmt.Sprintf("%s|%s|%d|%s", startStr, endStr, bucketMinutes, channel)
+	h.chartCacheMu.RLock()
+	if entry, ok := h.chartCacheData[cacheKey]; ok && time.Now().Before(entry.expiresAt) {
+		h.chartCacheMu.RUnlock()
+		c.JSON(http.StatusOK, entry.data)
+		return
+	}
+	h.chartCacheMu.RUnlock()
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+	defer cancel()
+
+	var cached database.ChartAggregation
+	if h.getRuntimeJSON(ctx, adminChartCacheNamespace, cacheKey, &cached) {
+		result := &cached
+		h.chartCacheMu.Lock()
+		h.chartCacheData[cacheKey] = &chartCacheEntry{
+			data:      result,
+			expiresAt: time.Now().Add(adminChartCacheTTL),
+		}
+		h.chartCacheMu.Unlock()
+		c.JSON(http.StatusOK, result)
+		return
+	}
+
+	result, err := h.db.GetChartAggregation(ctx, startTime, endTime, bucketMinutes, channel)
+	if err != nil {
+		writeInternalError(c, err)
+		return
+	}
+	h.setRuntimeJSON(ctx, adminChartCacheNamespace, cacheKey, result, adminChartCacheTTL)
+
+	// 写入缓存
+	h.chartCacheMu.Lock()
+	h.chartCacheData[cacheKey] = &chartCacheEntry{
+		data:      result,
+		expiresAt: time.Now().Add(adminChartCacheTTL),
+	}
+	// 清理过期条目（延迟清理，避免内存泄漏）
+	for k, v := range h.chartCacheData {
+		if time.Now().After(v.expiresAt) {
+			delete(h.chartCacheData, k)
+		}
+	}
+	h.chartCacheMu.Unlock()
+
+	c.JSON(http.StatusOK, result)
+}
+
+func parseOpsErrorPositiveInt64(c *gin.Context, name string) (*int64, bool) {
+	raw := strings.TrimSpace(c.Query(name))
+	if raw == "" {
+		return nil, true
+	}
+	parsed, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || parsed <= 0 {
+		writeError(c, http.StatusBadRequest, fmt.Sprintf("%s 参数无效，需要正整数", name))
+		return nil, false
+	}
+	return &parsed, true
+}
+
+func parseOpsErrorLogFilter(c *gin.Context, withPaging bool) (database.UsageLogFilter, bool) {
+	endTime := time.Now()
+	startTime := endTime.Add(-1 * time.Hour)
+	startStr := strings.TrimSpace(c.Query("start"))
+	endStr := strings.TrimSpace(c.Query("end"))
+	if startStr != "" || endStr != "" {
+		if startStr == "" || endStr == "" {
+			writeError(c, http.StatusBadRequest, "start/end 参数需要同时提供")
+			return database.UsageLogFilter{}, false
+		}
+		parsedStart, e1 := time.Parse(time.RFC3339, startStr)
+		parsedEnd, e2 := time.Parse(time.RFC3339, endStr)
+		if e1 != nil || e2 != nil {
+			writeError(c, http.StatusBadRequest, "start/end 参数格式错误，需要 RFC3339 格式")
+			return database.UsageLogFilter{}, false
+		}
+		startTime = parsedStart
+		endTime = parsedEnd
+	}
+
+	apiKeyID, ok := parseOpsErrorPositiveInt64(c, "api_key_id")
+	if !ok {
+		return database.UsageLogFilter{}, false
+	}
+	accountID, ok := parseOpsErrorPositiveInt64(c, "account_id")
+	if !ok {
+		return database.UsageLogFilter{}, false
+	}
+
+	filter := database.UsageLogFilter{
+		Start:           startTime,
+		End:             endTime,
+		Page:            1,
+		PageSize:        20,
+		Email:           strings.TrimSpace(c.Query("email")),
+		Model:           strings.TrimSpace(c.Query("model")),
+		Endpoint:        strings.TrimSpace(c.Query("endpoint")),
+		APIKeyID:        apiKeyID,
+		AccountID:       accountID,
+		ErrorOnly:       true,
+		IncludeCanceled: true,
+		ErrorKind:       strings.TrimSpace(c.Query("error_kind")),
+		Query:           strings.TrimSpace(c.Query("q")),
+		Channel:         parseUsageChannel(c),
+	}
+
+	status := strings.TrimSpace(c.Query("status"))
+	if status == "" {
+		status = strings.TrimSpace(c.Query("status_code"))
+	}
+	switch strings.ToLower(status) {
+	case "", "all":
+	case "4xx", "5xx":
+		filter.StatusFamily = strings.ToLower(status)
+	default:
+		statusCode, err := strconv.Atoi(status)
+		if err != nil || statusCode < 100 || statusCode > 599 {
+			writeError(c, http.StatusBadRequest, "status/status_code 参数无效")
+			return database.UsageLogFilter{}, false
+		}
+		filter.StatusCode = statusCode
+	}
+
+	if fastStr := c.Query("fast"); fastStr != "" {
+		v := fastStr == "true"
+		filter.FastOnly = &v
+	}
+	if streamStr := c.Query("stream"); streamStr != "" {
+		v := streamStr == "true"
+		filter.StreamOnly = &v
+	}
+
+	if withPaging {
+		if pageStr := c.Query("page"); pageStr != "" {
+			if page, err := strconv.Atoi(pageStr); err == nil && page > 0 {
+				filter.Page = page
+			}
+		}
+		if ps := c.Query("page_size"); ps != "" {
+			if n, err := strconv.Atoi(ps); err == nil && n > 0 && n <= 500 {
+				filter.PageSize = n
+			}
+		}
+	}
+
+	return filter, true
+}
+
+type opsErrorExportFile struct {
+	Version           int                   `json:"version"`
+	GeneratedAt       time.Time             `json:"generated_at"`
+	Range             opsErrorExportRange   `json:"range"`
+	Filters           opsErrorExportFilters `json:"filters"`
+	Options           opsErrorExportOptions `json:"options"`
+	TotalMatched      int                   `json:"total_matched"`
+	ExcludedCount     int                   `json:"excluded_count"`
+	ExportedCount     int                   `json:"exported_count"`
+	DuplicatesRemoved int                   `json:"duplicates_removed"`
+	Errors            []opsErrorExportEntry `json:"errors"`
+}
+
+type opsErrorExportRange struct {
+	Start time.Time `json:"start"`
+	End   time.Time `json:"end"`
+}
+
+type opsErrorExportFilters struct {
+	Email        string `json:"email,omitempty"`
+	Model        string `json:"model,omitempty"`
+	Endpoint     string `json:"endpoint,omitempty"`
+	APIKeyID     *int64 `json:"api_key_id,omitempty"`
+	AccountID    *int64 `json:"account_id,omitempty"`
+	FastOnly     *bool  `json:"fast_only,omitempty"`
+	StreamOnly   *bool  `json:"stream_only,omitempty"`
+	StatusCode   int    `json:"status_code,omitempty"`
+	StatusFamily string `json:"status_family,omitempty"`
+	ErrorKind    string `json:"error_kind,omitempty"`
+	Query        string `json:"query,omitempty"`
+}
+
+type opsErrorExportOptions struct {
+	Dedupe              bool  `json:"dedupe"`
+	ExcludedStatusCodes []int `json:"excluded_status_codes,omitempty"`
+}
+
+type opsErrorExportEntry struct {
+	Signature          string    `json:"signature"`
+	Occurrences        int       `json:"occurrences"`
+	FirstSeen          time.Time `json:"first_seen"`
+	LastSeen           time.Time `json:"last_seen"`
+	SampleIDs          []int64   `json:"sample_ids"`
+	AffectedAccountIDs []int64   `json:"affected_account_ids,omitempty"`
+	AffectedAPIKeyIDs  []int64   `json:"affected_api_key_ids,omitempty"`
+	ID                 int64     `json:"id"`
+	CreatedAt          time.Time `json:"created_at"`
+	StatusCode         int       `json:"status_code"`
+	ErrorKind          string    `json:"error_kind"`
+	ErrorMessage       string    `json:"error_message"`
+	AccountID          int64     `json:"account_id"`
+	AccountName        string    `json:"account_name"`
+	AccountEmail       string    `json:"account_email"`
+	APIKeyID           int64     `json:"api_key_id"`
+	APIKeyName         string    `json:"api_key_name"`
+	APIKeyMasked       string    `json:"api_key_masked"`
+	Endpoint           string    `json:"endpoint"`
+	UpstreamEndpoint   string    `json:"upstream_endpoint"`
+	Model              string    `json:"model"`
+	EffectiveModel     string    `json:"effective_model"`
+	Stream             bool      `json:"stream"`
+	DurationMs         int       `json:"duration_ms"`
+	FirstTokenMs       int       `json:"first_token_ms"`
+	IsRetryAttempt     bool      `json:"is_retry_attempt"`
+	AttemptIndex       int       `json:"attempt_index"`
+}
+
+// GetOpsErrorLogs 获取运维错误日志
+func (h *Handler) GetOpsErrorLogs(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
+	defer cancel()
+
+	filter, ok := parseOpsErrorLogFilter(c, true)
+	if !ok {
+		return
+	}
+	result, err := h.db.ListUsageLogsByTimeRangePaged(ctx, filter)
+	if err != nil {
+		writeInternalError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, result)
+}
+
+// ExportOpsErrorLogs 导出运维错误日志 JSON。
+func (h *Handler) ExportOpsErrorLogs(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
+	defer cancel()
+
+	filter, ok := parseOpsErrorLogFilter(c, false)
+	if !ok {
+		return
+	}
+	dedupe := parseBoolQueryDefault(c, "dedupe", true)
+	excludedStatusCodes, excludedStatusSet, ok := parseExcludedStatusCodes(c.Query("exclude_status"))
+	if !ok {
+		writeError(c, http.StatusBadRequest, "exclude_status 参数无效")
+		return
+	}
+
+	logs, err := h.db.ListUsageLogsByFilter(ctx, filter)
+	if err != nil {
+		writeInternalError(c, err)
+		return
+	}
+
+	exportFile := buildOpsErrorExportFile(logs, filter, dedupe, excludedStatusCodes, excludedStatusSet)
+	body, err := json.MarshalIndent(exportFile, "", "  ")
+	if err != nil {
+		writeInternalError(c, err)
+		return
+	}
+	body = append(body, '\n')
+
+	filename := fmt.Sprintf("ops-errors-%s.json", time.Now().Format("20060102-150405"))
+	c.Header("Content-Type", "application/json; charset=utf-8")
+	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	c.Data(http.StatusOK, "application/json; charset=utf-8", body)
+}
+
+func parseBoolQueryDefault(c *gin.Context, name string, fallback bool) bool {
+	raw := strings.ToLower(strings.TrimSpace(c.Query(name)))
+	switch raw {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return fallback
+	}
+}
+
+func parseExcludedStatusCodes(raw string) ([]int, map[int]bool, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, map[int]bool{}, true
+	}
+	seen := map[int]bool{}
+	var statuses []int
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		code, err := strconv.Atoi(part)
+		if err != nil || code < 100 || code > 599 {
+			return nil, nil, false
+		}
+		if !seen[code] {
+			seen[code] = true
+			statuses = append(statuses, code)
+		}
+	}
+	sort.Ints(statuses)
+	return statuses, seen, true
+}
+
+func buildOpsErrorExportFile(logs []*database.UsageLog, filter database.UsageLogFilter, dedupe bool, excludedStatusCodes []int, excludedStatusSet map[int]bool) opsErrorExportFile {
+	exportFile := opsErrorExportFile{
+		Version:      1,
+		GeneratedAt:  time.Now(),
+		Range:        opsErrorExportRange{Start: filter.Start, End: filter.End},
+		Filters:      opsErrorExportFiltersFromUsageFilter(filter),
+		Options:      opsErrorExportOptions{Dedupe: dedupe, ExcludedStatusCodes: excludedStatusCodes},
+		TotalMatched: len(logs),
+		Errors:       []opsErrorExportEntry{},
+	}
+
+	filteredLogs := make([]*database.UsageLog, 0, len(logs))
+	for _, logRow := range logs {
+		if logRow == nil {
+			continue
+		}
+		if excludedStatusSet[logRow.StatusCode] {
+			exportFile.ExcludedCount++
+			continue
+		}
+		filteredLogs = append(filteredLogs, logRow)
+	}
+
+	if !dedupe {
+		for _, logRow := range filteredLogs {
+			entry := newOpsErrorExportEntry(logRow)
+			exportFile.Errors = append(exportFile.Errors, entry)
+		}
+		exportFile.ExportedCount = len(exportFile.Errors)
+		return exportFile
+	}
+
+	entryBySignature := make(map[string]int)
+	for _, logRow := range filteredLogs {
+		entry := newOpsErrorExportEntry(logRow)
+		if idx, exists := entryBySignature[entry.Signature]; exists {
+			exportFile.Errors[idx].merge(logRow)
+			continue
+		}
+		entryBySignature[entry.Signature] = len(exportFile.Errors)
+		exportFile.Errors = append(exportFile.Errors, entry)
+	}
+	sort.SliceStable(exportFile.Errors, func(i, j int) bool {
+		if exportFile.Errors[i].Occurrences != exportFile.Errors[j].Occurrences {
+			return exportFile.Errors[i].Occurrences > exportFile.Errors[j].Occurrences
+		}
+		return exportFile.Errors[i].LastSeen.After(exportFile.Errors[j].LastSeen)
+	})
+	exportFile.ExportedCount = len(exportFile.Errors)
+	exportFile.DuplicatesRemoved = len(filteredLogs) - len(exportFile.Errors)
+	return exportFile
+}
+
+func opsErrorExportFiltersFromUsageFilter(filter database.UsageLogFilter) opsErrorExportFilters {
+	return opsErrorExportFilters{
+		Email:        filter.Email,
+		Model:        filter.Model,
+		Endpoint:     filter.Endpoint,
+		APIKeyID:     filter.APIKeyID,
+		AccountID:    filter.AccountID,
+		FastOnly:     filter.FastOnly,
+		StreamOnly:   filter.StreamOnly,
+		StatusCode:   filter.StatusCode,
+		StatusFamily: filter.StatusFamily,
+		ErrorKind:    filter.ErrorKind,
+		Query:        filter.Query,
+	}
+}
+
+func newOpsErrorExportEntry(logRow *database.UsageLog) opsErrorExportEntry {
+	entry := opsErrorExportEntry{
+		Signature:          opsErrorSignature(logRow),
+		Occurrences:        1,
+		FirstSeen:          logRow.CreatedAt,
+		LastSeen:           logRow.CreatedAt,
+		SampleIDs:          []int64{logRow.ID},
+		AffectedAccountIDs: appendUniqueInt64(nil, logRow.AccountID, 50),
+		AffectedAPIKeyIDs:  appendUniqueInt64(nil, logRow.APIKeyID, 50),
+		ID:                 logRow.ID,
+		CreatedAt:          logRow.CreatedAt,
+		StatusCode:         logRow.StatusCode,
+		ErrorKind:          logRow.UpstreamErrorKind,
+		ErrorMessage:       logRow.ErrorMessage,
+		AccountID:          logRow.AccountID,
+		AccountName:        logRow.AccountName,
+		AccountEmail:       logRow.AccountEmail,
+		APIKeyID:           logRow.APIKeyID,
+		APIKeyName:         logRow.APIKeyName,
+		APIKeyMasked:       logRow.APIKeyMasked,
+		Endpoint:           firstNonEmpty(logRow.InboundEndpoint, logRow.Endpoint),
+		UpstreamEndpoint:   logRow.UpstreamEndpoint,
+		Model:              logRow.Model,
+		EffectiveModel:     logRow.EffectiveModel,
+		Stream:             logRow.Stream,
+		DurationMs:         logRow.DurationMs,
+		FirstTokenMs:       logRow.FirstTokenMs,
+		IsRetryAttempt:     logRow.IsRetryAttempt,
+		AttemptIndex:       logRow.AttemptIndex,
+	}
+	return entry
+}
+
+func (entry *opsErrorExportEntry) merge(logRow *database.UsageLog) {
+	entry.Occurrences++
+	if logRow.CreatedAt.Before(entry.FirstSeen) {
+		entry.FirstSeen = logRow.CreatedAt
+	}
+	if logRow.CreatedAt.After(entry.LastSeen) {
+		entry.LastSeen = logRow.CreatedAt
+	}
+	entry.SampleIDs = appendUniqueInt64(entry.SampleIDs, logRow.ID, 20)
+	entry.AffectedAccountIDs = appendUniqueInt64(entry.AffectedAccountIDs, logRow.AccountID, 50)
+	entry.AffectedAPIKeyIDs = appendUniqueInt64(entry.AffectedAPIKeyIDs, logRow.APIKeyID, 50)
+}
+
+func opsErrorSignature(logRow *database.UsageLog) string {
+	parts := []string{
+		strconv.Itoa(logRow.StatusCode),
+		strings.TrimSpace(logRow.UpstreamErrorKind),
+		strings.Join(strings.Fields(logRow.ErrorMessage), " "),
+		firstNonEmpty(logRow.InboundEndpoint, logRow.Endpoint),
+		strings.TrimSpace(logRow.UpstreamEndpoint),
+		strings.TrimSpace(logRow.Model),
+		strings.TrimSpace(logRow.EffectiveModel),
+	}
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\x1f")))
+	return hex.EncodeToString(sum[:12])
+}
+
+func appendUniqueInt64(values []int64, value int64, limit int) []int64 {
+	if value <= 0 || (limit > 0 && len(values) >= limit) {
+		return values
+	}
+	for _, existing := range values {
+		if existing == value {
+			return values
+		}
+	}
+	return append(values, value)
+}
+
+func parseUsageLogBoolFilter(c *gin.Context, name string) (*bool, bool) {
+	raw, exists := c.GetQuery(name)
+	if !exists {
+		return nil, true
+	}
+	switch strings.TrimSpace(raw) {
+	case "true":
+		value := true
+		return &value, true
+	case "false":
+		value := false
+		return &value, true
+	default:
+		writeError(c, http.StatusBadRequest, name+" 参数无效，需要 true 或 false")
+		return nil, false
+	}
+}
+
+// GetOpsErrorSummary 获取运维错误日志概览
+func (h *Handler) GetOpsErrorSummary(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+	defer cancel()
+
+	filter, ok := parseOpsErrorLogFilter(c, false)
+	if !ok {
+		return
+	}
+	result, err := h.db.GetUsageErrorSummary(ctx, filter)
+	if err != nil {
+		writeInternalError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, result)
+}
+
+// GetUsageLogs 获取使用日志
+func (h *Handler) GetUsageLogs(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
+	defer cancel()
+
+	startStr := c.Query("start")
+	endStr := c.Query("end")
+
+	if startStr != "" && endStr != "" {
+		startTime, e1 := time.Parse(time.RFC3339, startStr)
+		endTime, e2 := time.Parse(time.RFC3339, endStr)
+		if e1 != nil || e2 != nil {
+			writeError(c, http.StatusBadRequest, "start/end 参数格式错误，需要 RFC3339 格式")
+			return
+		}
+
+		// 有 page 参数 → 服务端分页（Usage 页面表格）
+		if pageStr := c.Query("page"); pageStr != "" {
+			page, _ := strconv.Atoi(pageStr)
+			pageSize := 20
+			if ps := c.Query("page_size"); ps != "" {
+				if n, err := strconv.Atoi(ps); err == nil && n > 0 && n <= 500 {
+					pageSize = n
+				}
+			}
+			var apiKeyID *int64
+			if apiKeyIDStr := c.Query("api_key_id"); apiKeyIDStr != "" {
+				parsed, err := strconv.ParseInt(apiKeyIDStr, 10, 64)
+				if err != nil || parsed <= 0 {
+					writeError(c, http.StatusBadRequest, "api_key_id 参数无效，需要正整数")
+					return
+				}
+				apiKeyID = &parsed
+			}
+			var accountID *int64
+			if accountIDStr := c.Query("account_id"); accountIDStr != "" {
+				parsed, err := strconv.ParseInt(accountIDStr, 10, 64)
+				if err != nil || parsed <= 0 {
+					writeError(c, http.StatusBadRequest, "account_id 参数无效，需要正整数")
+					return
+				}
+				accountID = &parsed
+			}
+
+			filter := database.UsageLogFilter{
+				Start:     startTime,
+				End:       endTime,
+				Page:      page,
+				PageSize:  pageSize,
+				Email:     c.Query("email"),
+				Model:     c.Query("model"),
+				Endpoint:  c.Query("endpoint"),
+				APIKeyID:  apiKeyID,
+				AccountID: accountID,
+				Channel:   parseUsageChannel(c),
+			}
+			if fastStr := c.Query("fast"); fastStr != "" {
+				v := fastStr == "true"
+				filter.FastOnly = &v
+			}
+			if streamStr := c.Query("stream"); streamStr != "" {
+				v := streamStr == "true"
+				filter.StreamOnly = &v
+			}
+			var ok bool
+			filter.CompactOnly, ok = parseUsageLogBoolFilter(c, "compact")
+			if !ok {
+				return
+			}
+			filter.CompactionHistoryOnly, ok = parseUsageLogBoolFilter(c, "has_compaction_history")
+			if !ok {
+				return
+			}
+
+			result, err := h.db.ListUsageLogsByTimeRangePaged(ctx, filter)
+			if err != nil {
+				writeInternalError(c, err)
+				return
+			}
+			c.JSON(http.StatusOK, result)
+			return
+		}
+
+		// 无 page 参数 → 返回全量（Dashboard 图表聚合）
+		logs, err := h.db.ListUsageLogsByTimeRange(ctx, startTime, endTime)
+		if err != nil {
+			writeInternalError(c, err)
+			return
+		}
+		if logs == nil {
+			logs = []*database.UsageLog{}
+		}
+		c.JSON(http.StatusOK, usageLogsResponse{Logs: logs})
+		return
+	}
+
+	// 回退：limit 模式
+	limit := 50
+	if l := c.Query("limit"); l != "" {
+		if n, err := strconv.Atoi(l); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	logs, err := h.db.ListRecentUsageLogs(ctx, limit)
+	if err != nil {
+		writeInternalError(c, err)
+		return
+	}
+	if logs == nil {
+		logs = []*database.UsageLog{}
+	}
+	c.JSON(http.StatusOK, usageLogsResponse{Logs: logs})
+}
+
+// ClearUsageLogs 清空所有使用日志
+func (h *Handler) ClearUsageLogs(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+	defer cancel()
+
+	if err := h.db.ClearUsageLogs(ctx); err != nil {
+		writeInternalError(c, err)
+		return
+	}
+	h.deleteRuntimeCache(ctx, adminUsageStatsCacheNamespace, "global")
+	h.chartCacheMu.Lock()
+	h.chartCacheData = make(map[string]*chartCacheEntry)
+	h.chartCacheMu.Unlock()
+	c.JSON(http.StatusOK, gin.H{"message": "日志已清空"})
+}
+
+// ==================== API Keys ====================
+
+// ListAPIKeys 获取所有 API 密钥（脱敏版本）
+func (h *Handler) ListAPIKeys(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	keys, err := h.db.ListAPIKeys(ctx)
+	if err != nil {
+		writeInternalError(c, err)
+		return
+	}
+
+	// 检查是否有任何 key 配置了窗口 cost limit
+	var need5h, need7d, need30d, needDaily bool
+	for _, k := range keys {
+		if k.Limits.CostLimit5h > 0 {
+			need5h = true
+		}
+		if k.Limits.CostLimit7d > 0 {
+			need7d = true
+		}
+		if k.Limits.CostLimit30d > 0 {
+			need30d = true
+		}
+		if k.Limits.CostLimitDaily > 0 {
+			needDaily = true
+		}
+	}
+
+	// 按需批量查询窗口用量
+	var cost5h, cost7d, cost30d, costToday map[int64]float64
+	if need5h {
+		cost5h, _ = h.db.GetAllAPIKeysWindowCost(ctx, 5*time.Hour)
+	}
+	if need7d {
+		cost7d, _ = h.db.GetAllAPIKeysWindowCost(ctx, 7*24*time.Hour)
+	}
+	if need30d {
+		cost30d, _ = h.db.GetAllAPIKeysWindowCost(ctx, 30*24*time.Hour)
+	}
+	if needDaily {
+		costToday, _ = h.db.GetAllAPIKeysCostSince(ctx, database.StartOfDay(time.Now()))
+	}
+
+	// 最近使用时间：一次聚合，失败不阻断列表
+	lastUsedByID, _ := h.db.ListAPIKeyLastUsedAt(ctx)
+
+	// 转换为脱敏响应
+	maskedKeys := make([]*MaskedAPIKeyRow, 0, len(keys))
+	for _, k := range keys {
+		mk := NewMaskedAPIKeyRow(k)
+		if k.Limits.CostLimit5h > 0 || k.Limits.CostLimit7d > 0 || k.Limits.CostLimit30d > 0 || k.Limits.CostLimitDaily > 0 {
+			detail := &APIKeyWindowUsageDetail{}
+			if cost5h != nil {
+				detail.Cost5h = cost5h[k.ID]
+			}
+			if cost7d != nil {
+				detail.Cost7d = cost7d[k.ID]
+			}
+			if cost30d != nil {
+				detail.Cost30d = cost30d[k.ID]
+			}
+			if costToday != nil {
+				detail.CostToday = costToday[k.ID]
+			}
+			mk.WindowUsage = detail
+		}
+		if lastUsedByID != nil {
+			if lastUsed, ok := lastUsedByID[k.ID]; ok && !lastUsed.IsZero() {
+				formatted := lastUsed.Format(time.RFC3339)
+				mk.LastUsedAt = &formatted
+			}
+		}
+		maskedKeys = append(maskedKeys, mk)
+	}
+
+	c.JSON(http.StatusOK, apiKeysResponse{Keys: maskedKeys})
+}
+
+type createKeyReq struct {
+	Name            string                 `json:"name"`
+	Key             string                 `json:"key"`
+	QuotaLimit      *float64               `json:"quota_limit"`
+	Quota           *float64               `json:"quota"`
+	ExpiresAt       string                 `json:"expires_at"`
+	ExpiresInDays   *int                   `json:"expires_in_days"`
+	AllowedGroupIDs json.RawMessage        `json:"allowed_group_ids"`
+	Limits          *database.APIKeyLimits `json:"limits"`
+}
+
+// generateKey 生成随机 API Key
+func generateKey() string {
+	b := make([]byte, 24)
+	rand.Read(b)
+	return "sk-" + hex.EncodeToString(b)
+}
+
+// CreateAPIKey 创建新 API 密钥（增强版，带输入验证）
+func (h *Handler) CreateAPIKey(c *gin.Context) {
+	var req createKeyReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		req.Name = ""
+	}
+
+	// 输入验证和清理
+	req.Name = security.SanitizeInput(req.Name)
+	if req.Name == "" {
+		req.Name = "default"
+	}
+
+	// 验证名称长度
+	if utf8.RuneCountInString(req.Name) > 100 {
+		writeError(c, http.StatusBadRequest, "名称长度不能超过100字符")
+		return
+	}
+
+	// 检查XSS
+	if security.ContainsXSS(req.Name) {
+		writeError(c, http.StatusBadRequest, "名称包含非法字符")
+		return
+	}
+
+	quotaLimit := 0.0
+	if req.Quota != nil {
+		quotaLimit = *req.Quota
+	}
+	if req.QuotaLimit != nil {
+		quotaLimit = *req.QuotaLimit
+	}
+	if quotaLimit < 0 {
+		writeError(c, http.StatusBadRequest, "额度限制不能小于 0")
+		return
+	}
+	if quotaLimit > 1000000000 {
+		writeError(c, http.StatusBadRequest, "额度限制过大")
+		return
+	}
+
+	expiresAt, err := parseAPIKeyExpiresAt(req.ExpiresAt, req.ExpiresInDays)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	allowedGroupIDs, err := parseOptionalIntegerSliceField(req.AllowedGroupIDs, "allowed_group_ids")
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	key := req.Key
+	if key == "" {
+		key = generateKey()
+	} else {
+		// 验证用户提供的key格式
+		key = security.SanitizeInput(key)
+		if !strings.HasPrefix(key, "sk-") || len(key) < 20 {
+			writeError(c, http.StatusBadRequest, "API Key格式无效")
+			return
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+	if allowedGroupIDs.Set {
+		missing, err := h.db.VerifyAccountGroupIDs(ctx, allowedGroupIDs.Values)
+		if err != nil {
+			writeInternalError(c, err)
+			return
+		}
+		if len(missing) > 0 {
+			values := make([]string, 0, len(missing))
+			for _, value := range missing {
+				values = append(values, strconv.FormatInt(value, 10))
+			}
+			writeError(c, http.StatusBadRequest, "allowed_group_ids 包含不存在的分组 ID: "+strings.Join(values, ", "))
+			return
+		}
+	}
+
+	var limits database.APIKeyLimits
+	if req.Limits != nil {
+		limits = sanitizeAPIKeyLimits(*req.Limits)
+		if err := h.validateAPIKeyGroupIDs(ctx, limits.NoAffinityGroupIDs, "limits.no_affinity_group_ids"); err != nil {
+			writeError(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := h.validateAPIKeyScopeLimits(ctx, limits.ScopeLimits); err != nil {
+			writeError(c, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
+	id, err := h.db.InsertAPIKeyWithOptions(ctx, database.APIKeyInput{
+		Name:            req.Name,
+		Key:             key,
+		QuotaLimit:      quotaLimit,
+		ExpiresAt:       expiresAt,
+		AllowedGroupIDs: allowedGroupIDs.Values,
+		Limits:          limits,
+	})
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, "创建失败: "+err.Error())
+		return
+	}
+	if allowedGroupIDs.Set {
+		values := dedupeInt64(allowedGroupIDs.Values)
+		if h.store != nil {
+			h.store.SetAPIKeyAllowedGroups(id, values)
+		}
+	}
+	if h.store != nil {
+		h.store.SetAPIKeyNoAffinityGroups(id, limits.NoAffinityGroupIDs)
+		h.store.SetAPIKeyAllowedPlans(id, limits.PlanAllow)
+	}
+	// 新配的累计额度要立刻开始记账，不等落库侧的 60s 缓存过期。
+	h.db.InvalidateScopeQuotaKeyCache()
+	h.invalidateAPIKeyRuntimeCaches(ctx, key)
+
+	// 记录安全审计日志
+	security.SecurityAuditLog("API_KEY_CREATED", fmt.Sprintf("id=%d name=%s ip=%s", id, security.SanitizeLog(req.Name), c.ClientIP()))
+
+	var expiresAtResponse *string
+	if expiresAt.Valid {
+		formatted := expiresAt.Time.Format(time.RFC3339)
+		expiresAtResponse = &formatted
+	}
+	c.JSON(http.StatusOK, createAPIKeyResponse{
+		ID:              id,
+		Key:             key,
+		Name:            req.Name,
+		QuotaLimit:      quotaLimit,
+		QuotaUsed:       0,
+		ExpiresAt:       expiresAtResponse,
+		AllowedGroupIDs: dedupeInt64(allowedGroupIDs.Values),
+	})
+}
+
+type updateAPIKeyReq struct {
+	Name            *string                `json:"name"`
+	QuotaLimit      json.RawMessage        `json:"quota_limit"`
+	Quota           json.RawMessage        `json:"quota"`
+	ResetQuota      *bool                  `json:"reset_quota"`
+	ExpiresAt       json.RawMessage        `json:"expires_at"`
+	ExpiresInDays   *int                   `json:"expires_in_days"`
+	AllowedGroupIDs json.RawMessage        `json:"allowed_group_ids"`
+	Limits          *database.APIKeyLimits `json:"limits"`
+}
+
+func (h *Handler) UpdateAPIKey(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "无效 ID")
+		return
+	}
+	var req updateAPIKeyReq
+	decoder := json.NewDecoder(c.Request.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil {
+		writeError(c, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	allowedGroupIDs, err := parseOptionalIntegerSliceField(req.AllowedGroupIDs, "allowed_group_ids")
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	quotaLimit, quotaLimitSet, err := parseOptionalAPIKeyQuota(req.QuotaLimit, req.Quota)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	expiresAt, expiresAtSet, err := parseOptionalAPIKeyExpiration(req.ExpiresAt, req.ExpiresInDays)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+	row, err := h.db.GetAPIKeyByID(ctx, id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(c, http.StatusNotFound, "API Key 不存在")
+			return
+		}
+		writeInternalError(c, err)
+		return
+	}
+	if req.Name != nil {
+		name := security.SanitizeInput(*req.Name)
+		if strings.TrimSpace(name) == "" {
+			writeError(c, http.StatusBadRequest, "名称不能为空")
+			return
+		}
+		if utf8.RuneCountInString(name) > 100 {
+			writeError(c, http.StatusBadRequest, "名称长度不能超过100字符")
+			return
+		}
+		if security.ContainsXSS(name) {
+			writeError(c, http.StatusBadRequest, "名称包含非法字符")
+			return
+		}
+		req.Name = &name
+	}
+	if quotaLimitSet {
+		if quotaLimit > 1000000000 {
+			writeError(c, http.StatusBadRequest, "额度限制不能超过 1000000000")
+			return
+		}
+	}
+	var allowedGroupValues []int64
+	if allowedGroupIDs.Set {
+		missing, err := h.db.VerifyAccountGroupIDs(ctx, allowedGroupIDs.Values)
+		if err != nil {
+			writeInternalError(c, err)
+			return
+		}
+		if len(missing) > 0 {
+			values := make([]string, 0, len(missing))
+			for _, value := range missing {
+				values = append(values, strconv.FormatInt(value, 10))
+			}
+			writeError(c, http.StatusBadRequest, "allowed_group_ids 包含不存在的分组 ID: "+strings.Join(values, ", "))
+			return
+		}
+		allowedGroupValues = dedupeInt64(allowedGroupIDs.Values)
+	}
+	update := database.APIKeyUpdate{
+		QuotaLimit:         quotaLimit,
+		QuotaLimitSet:      quotaLimitSet,
+		ResetQuota:         req.ResetQuota != nil && *req.ResetQuota,
+		ExpiresAt:          expiresAt,
+		ExpiresAtSet:       expiresAtSet,
+		AllowedGroupIDs:    allowedGroupValues,
+		AllowedGroupIDsSet: allowedGroupIDs.Set,
+	}
+	if req.Name != nil {
+		update.Name = *req.Name
+		update.NameSet = true
+	}
+	if req.Limits != nil {
+		update.Limits = sanitizeAPIKeyLimits(*req.Limits)
+		if err := h.validateAPIKeyGroupIDs(ctx, update.Limits.NoAffinityGroupIDs, "limits.no_affinity_group_ids"); err != nil {
+			writeError(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := h.validateAPIKeyScopeLimits(ctx, update.Limits.ScopeLimits); err != nil {
+			writeError(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		update.LimitsSet = true
+	}
+	if err := h.db.UpdateAPIKey(ctx, id, update); err != nil {
+		writeInternalError(c, err)
+		return
+	}
+	if allowedGroupIDs.Set && h.store != nil {
+		h.store.SetAPIKeyAllowedGroups(id, allowedGroupValues)
+	}
+	if update.LimitsSet && h.store != nil {
+		h.store.SetAPIKeyNoAffinityGroups(id, update.Limits.NoAffinityGroupIDs)
+		h.store.SetAPIKeyAllowedPlans(id, update.Limits.PlanAllow)
+	}
+	if update.LimitsSet {
+		h.db.InvalidateScopeQuotaKeyCache()
+	}
+	h.invalidateAPIKeyRuntimeCaches(ctx, row.Key)
+	writeMessage(c, http.StatusOK, "API Key 已更新")
+}
+
+// sanitizeAPIKeyLimits 把请求体里来的 limits 归一:负值置 0,空白模型名过滤,字符串小写。
+// 同时配置 ModelAllow + ModelDeny 时白名单优先(在 enforce 时已生效),这里不强制清空黑名单。
+func sanitizeAPIKeyLimits(in database.APIKeyLimits) database.APIKeyLimits {
+	clean := func(items []string) []string {
+		if len(items) == 0 {
+			return nil
+		}
+		seen := make(map[string]struct{}, len(items))
+		out := make([]string, 0, len(items))
+		for _, item := range items {
+			item = strings.TrimSpace(item)
+			if item == "" {
+				continue
+			}
+			lower := strings.ToLower(item)
+			if _, ok := seen[lower]; ok {
+				continue
+			}
+			seen[lower] = struct{}{}
+			out = append(out, item)
+		}
+		return out
+	}
+	out := database.APIKeyLimits{
+		ModelAllow:             clean(in.ModelAllow),
+		ModelDeny:              clean(in.ModelDeny),
+		PlanAllow:              cleanPlanAllow(in.PlanAllow),
+		NoAffinityGroupIDs:     dedupeInt64(in.NoAffinityGroupIDs),
+		RPM:                    maxInt(in.RPM, 0),
+		RPD:                    maxInt(in.RPD, 0),
+		MaxConcurrency:         maxInt(in.MaxConcurrency, 0),
+		CostLimit5h:            maxFloat(in.CostLimit5h, 0),
+		CostLimit7d:            maxFloat(in.CostLimit7d, 0),
+		CostLimit30d:           maxFloat(in.CostLimit30d, 0),
+		CostLimitDaily:         maxFloat(in.CostLimitDaily, 0),
+		TokenLimit5h:           maxInt64(in.TokenLimit5h, 0),
+		TokenLimit7d:           maxInt64(in.TokenLimit7d, 0),
+		TokenLimit30d:          maxInt64(in.TokenLimit30d, 0),
+		TokenLimitDaily:        maxInt64(in.TokenLimitDaily, 0),
+		DisableImageGeneration: in.DisableImageGeneration,
+		ImageGenerationPolicy:  sanitizeImageGenerationPolicy(in),
+		AutoCompactOnOverflow:  in.AutoCompactOnOverflow,
+		UpstreamChannel:        in.ResolveUpstreamChannel(),
+		ScopeLimits:            database.NormalizeAPIKeyScopeLimits(in.ScopeLimits),
+	}
+	// 归一后旧 bool 与新 policy 保持一致，避免两处配置漂移。
+	out.DisableImageGeneration = out.ImageGenerationPolicy == database.ImageGenerationPolicyBlock
+	if out.ImageGenerationPolicy == database.ImageGenerationPolicyAllow {
+		out.ImageGenerationPolicy = ""
+	}
+	return out
+}
+
+func (h *Handler) validateAPIKeyGroupIDs(ctx context.Context, groupIDs []int64, field string) error {
+	if len(groupIDs) == 0 {
+		return nil
+	}
+	missing, err := h.db.VerifyAccountGroupIDs(ctx, groupIDs)
+	if err != nil {
+		return err
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("%s 包含不存在的分组 ID: %s", field, joinInt64s(missing))
+	}
+	return nil
+}
+
+// validateAPIKeyScopeLimits 校验分组 / 账号维度限额指向的 scope 真实存在（issue #439）。
+// 分组查 DB;账号查运行时账号池（回收站里的账号视为不存在）。指向错误的 ID 会让限额
+// 永远不触发，所以这里直接 400 而不是静默丢弃。
+func (h *Handler) validateAPIKeyScopeLimits(ctx context.Context, scopes []database.APIKeyScopeLimit) error {
+	if len(scopes) == 0 {
+		return nil
+	}
+	groupIDs := make([]int64, 0, len(scopes))
+	accountIDs := make([]int64, 0, len(scopes))
+	for _, scope := range scopes {
+		if scope.ResolveScopeType() == database.APIKeyScopeTypeAccount {
+			accountIDs = append(accountIDs, scope.ScopeID)
+			continue
+		}
+		groupIDs = append(groupIDs, scope.ScopeID)
+	}
+	if len(groupIDs) > 0 {
+		missing, err := h.db.VerifyAccountGroupIDs(ctx, groupIDs)
+		if err != nil {
+			return err
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf("limits.scope_limits 包含不存在的分组 ID: %s", joinInt64s(missing))
+		}
+	}
+	if len(accountIDs) > 0 && h.store != nil {
+		missing := make([]int64, 0)
+		for _, id := range accountIDs {
+			if h.store.FindByID(id) == nil {
+				missing = append(missing, id)
+			}
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf("limits.scope_limits 包含不存在的账号 ID: %s", joinInt64s(missing))
+		}
+	}
+	return nil
+}
+
+func joinInt64s(values []int64) string {
+	parts := make([]string, 0, len(values))
+	for _, value := range values {
+		parts = append(parts, strconv.FormatInt(value, 10))
+	}
+	return strings.Join(parts, ", ")
+}
+
+// sanitizeImageGenerationPolicy 归一图片工具策略取值（allow/strip/block），并兼容旧的
+// DisableImageGeneration bool：显式 policy 优先，未设时 bool=true 视为 block。
+func sanitizeImageGenerationPolicy(in database.APIKeyLimits) string {
+	switch strings.ToLower(strings.TrimSpace(in.ImageGenerationPolicy)) {
+	case database.ImageGenerationPolicyStrip:
+		return database.ImageGenerationPolicyStrip
+	case database.ImageGenerationPolicyBlock:
+		return database.ImageGenerationPolicyBlock
+	case database.ImageGenerationPolicyAllow:
+		return database.ImageGenerationPolicyAllow
+	}
+	if in.DisableImageGeneration {
+		return database.ImageGenerationPolicyBlock
+	}
+	return database.ImageGenerationPolicyAllow
+}
+
+// knownAPIKeyPlanFilters 是账号套餐白名单允许的取值集合。与前端 PlanMultiSelect 的
+// 选项、以及 Accounts 页的套餐筛选保持一致(按原始 plan_type 精确匹配,pro 与 prolite
+// 相互独立)。未知值在 cleanPlanAllow 中被丢弃,避免把打字错误写进过滤条件后导致该
+// Key 永远选不到账号。
+var knownAPIKeyPlanFilters = map[string]struct{}{
+	"free": {}, "plus": {}, "pro": {}, "prolite": {}, "team": {}, "k12": {}, "go": {},
+}
+
+// cleanPlanAllow 归一账号套餐白名单:小写去空白、丢弃未知值并去重。
+func cleanPlanAllow(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		plan := strings.ToLower(strings.TrimSpace(item))
+		if plan == "" {
+			continue
+		}
+		if _, ok := knownAPIKeyPlanFilters[plan]; !ok {
+			continue
+		}
+		if _, ok := seen[plan]; ok {
+			continue
+		}
+		seen[plan] = struct{}{}
+		out = append(out, plan)
+	}
+	return out
+}
+
+func maxInt(v, lo int) int {
+	if v < lo {
+		return lo
+	}
+	return v
+}
+
+func maxInt64(v, lo int64) int64 {
+	if v < lo {
+		return lo
+	}
+	return v
+}
+
+func maxFloat(v, lo float64) float64 {
+	if v < lo {
+		return lo
+	}
+	return v
+}
+
+func parseOptionalAPIKeyQuota(quotaLimitRaw, quotaRaw json.RawMessage) (float64, bool, error) {
+	raw := quotaLimitRaw
+	if len(raw) == 0 {
+		raw = quotaRaw
+	}
+	if len(raw) == 0 {
+		return 0, false, nil
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return 0, true, nil
+	}
+	var value float64
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return 0, true, fmt.Errorf("额度限制必须是数字")
+	}
+	if value < 0 {
+		return 0, true, fmt.Errorf("额度限制不能小于 0")
+	}
+	return value, true, nil
+}
+
+func parseOptionalAPIKeyExpiration(raw json.RawMessage, expiresInDays *int) (sql.NullTime, bool, error) {
+	if expiresInDays != nil {
+		expiresAt, err := parseAPIKeyExpiresAt("", expiresInDays)
+		return expiresAt, true, err
+	}
+	if len(raw) == 0 {
+		return sql.NullTime{}, false, nil
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return sql.NullTime{}, true, nil
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return sql.NullTime{}, true, fmt.Errorf("过期时间格式无效")
+	}
+	expiresAt, err := parseAPIKeyExpiresAt(value, nil)
+	return expiresAt, true, err
+}
+
+func parseAPIKeyExpiresAt(raw string, expiresInDays *int) (sql.NullTime, error) {
+	if expiresInDays != nil {
+		if *expiresInDays < 0 {
+			return sql.NullTime{}, fmt.Errorf("过期天数不能小于 0")
+		}
+		if *expiresInDays > 0 {
+			if *expiresInDays > 3650 {
+				return sql.NullTime{}, fmt.Errorf("过期天数不能超过 3650 天")
+			}
+			return sql.NullTime{Time: time.Now().AddDate(0, 0, *expiresInDays), Valid: true}, nil
+		}
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return sql.NullTime{}, nil
+	}
+	layouts := []string{time.RFC3339, "2006-01-02T15:04", "2006-01-02 15:04", "2006-01-02"}
+	var parsed time.Time
+	var err error
+	for _, layout := range layouts {
+		if layout == time.RFC3339 {
+			parsed, err = time.Parse(layout, raw)
+		} else {
+			parsed, err = time.ParseInLocation(layout, raw, time.Local)
+		}
+		if err == nil {
+			if layout == "2006-01-02" {
+				parsed = parsed.Add(24*time.Hour - time.Nanosecond)
+			}
+			if !parsed.After(time.Now()) {
+				return sql.NullTime{}, fmt.Errorf("过期时间必须晚于当前时间")
+			}
+			return sql.NullTime{Time: parsed, Valid: true}, nil
+		}
+	}
+	return sql.NullTime{}, fmt.Errorf("过期时间格式无效")
+}
+
+// DeleteAPIKey 删除 API 密钥
+func (h *Handler) DeleteAPIKey(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "无效 ID")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	keyToInvalidate := ""
+	if row, err := h.db.GetAPIKeyByID(ctx, id); err == nil && row != nil {
+		keyToInvalidate = row.Key
+	}
+	if err := h.db.DeleteAPIKey(ctx, id); err != nil {
+		writeError(c, http.StatusInternalServerError, "删除失败: "+err.Error())
+		return
+	}
+	if h.store != nil {
+		h.store.SetAPIKeyAllowedGroups(id, nil)
+		h.store.SetAPIKeyNoAffinityGroups(id, nil)
+		h.store.SetAPIKeyAllowedPlans(id, nil)
+		h.store.RemovePromptFilterNewAPIBinding(id)
+	}
+	h.invalidateAPIKeyRuntimeCaches(ctx, keyToInvalidate)
+	writeMessage(c, http.StatusOK, "已删除")
+}
+
+// ==================== Settings ====================
+
+type settingsResponse struct {
+	SiteName                            string `json:"site_name"`
+	SiteLogo                            string `json:"site_logo"`
+	BackgroundImage                     string `json:"background_image"`
+	BackgroundOpacity                   int    `json:"background_opacity"`
+	BackgroundBlur                      int    `json:"background_blur"`
+	BackgroundGlassOpacity              int    `json:"background_glass_opacity"`
+	BackgroundGlassBlur                 int    `json:"background_glass_blur"`
+	MaxConcurrency                      int    `json:"max_concurrency"`
+	GlobalRPM                           int    `json:"global_rpm"`
+	TestModel                           string `json:"test_model"`
+	TestContent                         string `json:"test_content"`
+	TestConcurrency                     int    `json:"test_concurrency"`
+	BackgroundRefreshIntervalMinutes    int    `json:"background_refresh_interval_minutes"`
+	UsageProbeMaxAgeMinutes             int    `json:"usage_probe_max_age_minutes"`
+	UsageProbeConcurrency               int    `json:"usage_probe_concurrency"`
+	UsageProbeResponsesFallbackEnabled  bool   `json:"usage_probe_responses_fallback_enabled"`
+	RecoveryProbeIntervalMinutes        int    `json:"recovery_probe_interval_minutes"`
+	LazyMode                            bool   `json:"lazy_mode"`
+	ProxyURL                            string `json:"proxy_url"`
+	PgMaxConns                          int    `json:"pg_max_conns"`
+	RedisPoolSize                       int    `json:"redis_pool_size"`
+	AutoCleanUnauthorized               bool   `json:"auto_clean_unauthorized"`
+	AutoCleanRateLimited                bool   `json:"auto_clean_rate_limited"`
+	AdminSecret                         string `json:"admin_secret"`
+	AdminAuthSource                     string `json:"admin_auth_source"`
+	AutoCleanFullUsage                  bool   `json:"auto_clean_full_usage"`
+	AutoCleanError                      bool   `json:"auto_clean_error"`
+	AutoCleanExpired                    bool   `json:"auto_clean_expired"`
+	AutoResetCreditsEnabled             bool   `json:"auto_reset_credits_enabled"`
+	AutoResetCreditsBeforeExpiryMin     int    `json:"auto_reset_credits_before_expiry_min"`
+	ProxyPoolEnabled                    bool   `json:"proxy_pool_enabled"`
+	FastSchedulerEnabled                bool   `json:"fast_scheduler_enabled"`
+	CodexForceWebsocket                 bool   `json:"codex_force_websocket"`
+	CodexWSWeakNetworkMode              bool   `json:"codex_ws_weak_network_mode"`
+	CodexWSKeepaliveEnabled             bool   `json:"codex_ws_keepalive_enabled"`
+	CodexWSKeepaliveIntervalSec         int    `json:"codex_ws_keepalive_interval_sec"`
+	CodexWSHideUpstreamErrors           bool   `json:"codex_ws_hide_upstream_errors"`
+	CodexWSSilentRetryEnabled           bool   `json:"codex_ws_silent_retry_enabled"`
+	CodexWSSilentMaxRetries             int    `json:"codex_ws_silent_max_retries"`
+	CodexWSSizeRouterEnabled            bool   `json:"codex_ws_size_router_enabled"`
+	CodexWSBusyAcquireMaxWaitSec        int    `json:"codex_ws_busy_acquire_max_wait_sec"`
+	CodexWSBusyOverflowEnabled          bool   `json:"codex_ws_busy_overflow_enabled"`
+	CodexWSBusyPatienceSec              int    `json:"codex_ws_busy_patience_sec"`
+	OverflowAutoCompactEnabled          bool   `json:"overflow_auto_compact_enabled"`
+	CodexPreflightSSEPassthroughEnabled bool   `json:"codex_preflight_sse_passthrough_enabled"`
+	FirstTokenExcludesWsAcquire         bool   `json:"first_token_excludes_ws_acquire"`
+	CodexContinueThinkingEnabled        bool   `json:"codex_continue_thinking_enabled"`
+	CodexContinueMaxRounds              int    `json:"codex_continue_max_rounds"`
+	UTLSShutdownTimeoutMinutes          int    `json:"utls_shutdown_timeout_minutes"`
+	CodexCLIVersionSyncEnabled          bool   `json:"codex_cli_version_sync_enabled"`
+	CodexCLIVersionSyncIntervalHours    int    `json:"codex_cli_version_sync_interval_hours"`
+	CodexSyncedCLIVersion               string `json:"codex_synced_cli_version"`
+	SchedulerMode                       string `json:"scheduler_mode"`
+	AffinityMode                        string `json:"affinity_mode"`
+	GrokAffinityMode                    string `json:"grok_affinity_mode"`
+	GrokProbeEnabled                    bool   `json:"grok_probe_enabled"`
+	GrokProbeIntervalMinutes            int    `json:"grok_probe_interval_minutes"`
+	GrokMaxRateLimitRetries             int    `json:"grok_max_rate_limit_retries"`
+	GrokOAuthClientID                   string `json:"grok_oauth_client_id"`
+	// GrokOAuthClientIDEnvOverride 为 true 时，环境变量 GROK_OAUTH_CLIENT_ID 正压着上面这个设置，
+	// 前端据此提示「当前以环境变量为准」。GrokOAuthClientIDEffective 是实际生效值。
+	GrokOAuthClientIDEnvOverride       bool                             `json:"grok_oauth_client_id_env_override"`
+	GrokOAuthClientIDEffective         string                           `json:"grok_oauth_client_id_effective"`
+	MaxRetries                         int                              `json:"max_retries"`
+	MaxRateLimitRetries                int                              `json:"max_rate_limit_retries"`
+	RetryIntervalMS                    int                              `json:"retry_interval_ms"`
+	TransportRetryPolicy               string                           `json:"transport_retry_policy"`
+	AllowRemoteMigration               bool                             `json:"allow_remote_migration"`
+	DatabaseDriver                     string                           `json:"database_driver"`
+	DatabaseLabel                      string                           `json:"database_label"`
+	CacheDriver                        string                           `json:"cache_driver"`
+	CacheLabel                         string                           `json:"cache_label"`
+	ExpiredCleaned                     int                              `json:"expired_cleaned,omitempty"`
+	ModelMapping                       string                           `json:"model_mapping"`
+	CodexModelMapping                  string                           `json:"codex_model_mapping"`
+	PayloadRules                       string                           `json:"payload_rules"`
+	ReasoningEffortModels              string                           `json:"reasoning_effort_models"`
+	ResinURL                           string                           `json:"resin_url"`
+	ResinPlatformName                  string                           `json:"resin_platform_name"`
+	PromptFilterEnabled                bool                             `json:"prompt_filter_enabled"`
+	PromptFilterMode                   string                           `json:"prompt_filter_mode"`
+	PromptFilterThreshold              int                              `json:"prompt_filter_threshold"`
+	PromptFilterStrictThreshold        int                              `json:"prompt_filter_strict_threshold"`
+	PromptFilterStrictTerminalEnabled  bool                             `json:"prompt_filter_strict_terminal_enabled"`
+	PromptFilterAdvancedConfig         string                           `json:"prompt_filter_advanced_config"`
+	PromptFilterLogMatches             bool                             `json:"prompt_filter_log_matches"`
+	PromptFilterMaxTextLength          int                              `json:"prompt_filter_max_text_length"`
+	PromptFilterSensitiveWords         string                           `json:"prompt_filter_sensitive_words"`
+	PromptFilterCustomPatterns         string                           `json:"prompt_filter_custom_patterns"`
+	PromptFilterPatternQuarantines     []promptfilter.PatternQuarantine `json:"prompt_filter_pattern_quarantines,omitempty"`
+	PromptFilterDisabledPatterns       string                           `json:"prompt_filter_disabled_patterns"`
+	PromptFilterReviewEnabled          bool                             `json:"prompt_filter_review_enabled"`
+	PromptFilterReviewAPIKeyConfigured bool                             `json:"prompt_filter_review_api_key_configured"`
+	PromptFilterReviewAPIKeyCount      int                              `json:"prompt_filter_review_api_key_count"`
+	PromptFilterReviewBaseURL          string                           `json:"prompt_filter_review_base_url"`
+	PromptFilterReviewModel            string                           `json:"prompt_filter_review_model"`
+	PromptFilterReviewTimeoutSeconds   int                              `json:"prompt_filter_review_timeout_seconds"`
+	PromptFilterReviewFailClosed       bool                             `json:"prompt_filter_review_fail_closed"`
+	ClientCompatMode                   string                           `json:"client_compat_mode"`
+	CodexMinCLIVersion                 string                           `json:"codex_min_cli_version"`
+	CodexUserAgentConfig               string                           `json:"codex_user_agent_config"`
+	UsageLogMode                       string                           `json:"usage_log_mode"`
+	UsageLogBatchSize                  int                              `json:"usage_log_batch_size"`
+	UsageLogFlushIntervalSeconds       int                              `json:"usage_log_flush_interval_seconds"`
+	StreamFlushPolicy                  string                           `json:"stream_flush_policy"`
+	StreamFlushIntervalMS              int                              `json:"stream_flush_interval_ms"`
+	FirstTokenMode                     string                           `json:"first_token_mode"`
+	FirstTokenTimeoutSeconds           int                              `json:"first_token_timeout_seconds"`
+	BillingTierPolicy                  string                           `json:"billing_tier_policy"`
+	ShowFullUsageNumbers               bool                             `json:"show_full_usage_numbers"`
+	PublicKeyUsagePageEnabled          bool                             `json:"public_key_usage_page_enabled"`
+	PublicImageStudioPageEnabled       bool                             `json:"public_image_studio_page_enabled"`
+	PublicAccountPortalPageEnabled     bool                             `json:"public_account_portal_page_enabled"`
+	ImageStorageBackend                string                           `json:"image_storage_backend"`
+	ImageS3Endpoint                    string                           `json:"image_s3_endpoint"`
+	ImageS3Region                      string                           `json:"image_s3_region"`
+	ImageS3Bucket                      string                           `json:"image_s3_bucket"`
+	ImageS3AccessKey                   string                           `json:"image_s3_access_key"`
+	ImageS3SecretKey                   string                           `json:"image_s3_secret_key"`
+	ImageS3Prefix                      string                           `json:"image_s3_prefix"`
+	ImageS3ForcePathStyle              bool                             `json:"image_s3_force_path_style"`
+	AutoPause5hThreshold               float64                          `json:"auto_pause_5h_threshold"`
+	AutoPause7dThreshold               float64                          `json:"auto_pause_7d_threshold"`
+	AutoPause5hGuardBandPercent        float64                          `json:"auto_pause_5h_guard_band_percent"`
+	AutoPause5hGuardConcurrency        int                              `json:"auto_pause_5h_guard_concurrency"`
+	SmartPacingEnabled                 bool                             `json:"smart_pacing_enabled"`
+	SmartPacingMinConcurrency          int                              `json:"smart_pacing_min_concurrency"`
+	SmartPacingWindows                 string                           `json:"smart_pacing_windows"`
+	IgnoreUsageLimitStatus             bool                             `json:"ignore_usage_limit_status"`
+	ResponseCacheLocalMaxBytes         int64                            `json:"response_cache_local_max_bytes"`
+	ResponseCacheLocalMaxEntryBytes    int64                            `json:"response_cache_local_max_entry_bytes"`
+	ResponseCacheReconstructMaxBytes   int64                            `json:"response_cache_reconstruct_max_bytes"`
+	ResponseCacheConfigGeneration      int64                            `json:"response_cache_config_generation"`
+}
+
+type rawJSON = json.RawMessage
+
+type updateSettingsReq struct {
+	SiteName                            *string  `json:"site_name"`
+	SiteLogo                            *string  `json:"site_logo"`
+	BackgroundImage                     *string  `json:"background_image"`
+	BackgroundOpacity                   *int     `json:"background_opacity"`
+	BackgroundBlur                      *int     `json:"background_blur"`
+	BackgroundGlassOpacity              *int     `json:"background_glass_opacity"`
+	BackgroundGlassBlur                 *int     `json:"background_glass_blur"`
+	MaxConcurrency                      *int     `json:"max_concurrency"`
+	GlobalRPM                           *int     `json:"global_rpm"`
+	TestModel                           *string  `json:"test_model"`
+	TestContent                         *string  `json:"test_content"`
+	TestConcurrency                     *int     `json:"test_concurrency"`
+	BackgroundRefreshIntervalMinutes    *int     `json:"background_refresh_interval_minutes"`
+	UsageProbeMaxAgeMinutes             *int     `json:"usage_probe_max_age_minutes"`
+	UsageProbeConcurrency               *int     `json:"usage_probe_concurrency"`
+	UsageProbeResponsesFallbackEnabled  *bool    `json:"usage_probe_responses_fallback_enabled"`
+	RecoveryProbeIntervalMinutes        *int     `json:"recovery_probe_interval_minutes"`
+	LazyMode                            *bool    `json:"lazy_mode"`
+	ProxyURL                            *string  `json:"proxy_url"`
+	PgMaxConns                          *int     `json:"pg_max_conns"`
+	RedisPoolSize                       *int     `json:"redis_pool_size"`
+	AutoCleanUnauthorized               *bool    `json:"auto_clean_unauthorized"`
+	AutoCleanRateLimited                *bool    `json:"auto_clean_rate_limited"`
+	AdminSecret                         *string  `json:"admin_secret"`
+	AutoCleanFullUsage                  *bool    `json:"auto_clean_full_usage"`
+	AutoCleanError                      *bool    `json:"auto_clean_error"`
+	AutoCleanExpired                    *bool    `json:"auto_clean_expired"`
+	AutoResetCreditsEnabled             *bool    `json:"auto_reset_credits_enabled"`
+	AutoResetCreditsBeforeExpiryMin     *int     `json:"auto_reset_credits_before_expiry_min"`
+	ProxyPoolEnabled                    *bool    `json:"proxy_pool_enabled"`
+	FastSchedulerEnabled                *bool    `json:"fast_scheduler_enabled"`
+	CodexForceWebsocket                 *bool    `json:"codex_force_websocket"`
+	CodexWSWeakNetworkMode              *bool    `json:"codex_ws_weak_network_mode"`
+	CodexWSKeepaliveEnabled             *bool    `json:"codex_ws_keepalive_enabled"`
+	CodexWSKeepaliveIntervalSec         *int     `json:"codex_ws_keepalive_interval_sec"`
+	CodexWSHideUpstreamErrors           *bool    `json:"codex_ws_hide_upstream_errors"`
+	CodexWSSilentRetryEnabled           *bool    `json:"codex_ws_silent_retry_enabled"`
+	CodexWSSilentMaxRetries             *int     `json:"codex_ws_silent_max_retries"`
+	CodexWSSizeRouterEnabled            *bool    `json:"codex_ws_size_router_enabled"`
+	CodexWSBusyAcquireMaxWaitSec        *int     `json:"codex_ws_busy_acquire_max_wait_sec"`
+	CodexWSBusyOverflowEnabled          *bool    `json:"codex_ws_busy_overflow_enabled"`
+	CodexWSBusyPatienceSec              *int     `json:"codex_ws_busy_patience_sec"`
+	OverflowAutoCompactEnabled          *bool    `json:"overflow_auto_compact_enabled"`
+	CodexPreflightSSEPassthroughEnabled *bool    `json:"codex_preflight_sse_passthrough_enabled"`
+	FirstTokenExcludesWsAcquire         *bool    `json:"first_token_excludes_ws_acquire"`
+	CodexContinueThinkingEnabled        *bool    `json:"codex_continue_thinking_enabled"`
+	CodexContinueMaxRounds              *int     `json:"codex_continue_max_rounds"`
+	UTLSShutdownTimeoutMinutes          *int     `json:"utls_shutdown_timeout_minutes"`
+	CodexCLIVersionSyncEnabled          *bool    `json:"codex_cli_version_sync_enabled"`
+	CodexCLIVersionSyncIntervalHours    *int     `json:"codex_cli_version_sync_interval_hours"`
+	SchedulerMode                       *string  `json:"scheduler_mode"`
+	AffinityMode                        *string  `json:"affinity_mode"`
+	GrokAffinityMode                    *string  `json:"grok_affinity_mode"`
+	GrokProbeEnabled                    *bool    `json:"grok_probe_enabled"`
+	GrokProbeIntervalMinutes            *int     `json:"grok_probe_interval_minutes"`
+	GrokMaxRateLimitRetries             *int     `json:"grok_max_rate_limit_retries"`
+	GrokOAuthClientID                   *string  `json:"grok_oauth_client_id"`
+	MaxRetries                          *int     `json:"max_retries"`
+	MaxRateLimitRetries                 *int     `json:"max_rate_limit_retries"`
+	RetryIntervalMS                     *int     `json:"retry_interval_ms"`
+	TransportRetryPolicy                *string  `json:"transport_retry_policy"`
+	AllowRemoteMigration                *bool    `json:"allow_remote_migration"`
+	ModelMapping                        *string  `json:"model_mapping"`
+	CodexModelMapping                   *string  `json:"codex_model_mapping"`
+	PayloadRules                        *string  `json:"payload_rules"`
+	ReasoningEffortModels               *string  `json:"reasoning_effort_models"`
+	ResinURL                            *string  `json:"resin_url"`
+	ResinPlatformName                   *string  `json:"resin_platform_name"`
+	PromptFilterEnabled                 *bool    `json:"prompt_filter_enabled"`
+	PromptFilterMode                    *string  `json:"prompt_filter_mode"`
+	PromptFilterThreshold               *int     `json:"prompt_filter_threshold"`
+	PromptFilterStrictThreshold         *int     `json:"prompt_filter_strict_threshold"`
+	PromptFilterStrictTerminalEnabled   *bool    `json:"prompt_filter_strict_terminal_enabled"`
+	PromptFilterAdvancedConfig          *string  `json:"prompt_filter_advanced_config"`
+	PromptFilterLogMatches              *bool    `json:"prompt_filter_log_matches"`
+	PromptFilterMaxTextLength           *int     `json:"prompt_filter_max_text_length"`
+	PromptFilterSensitiveWords          *string  `json:"prompt_filter_sensitive_words"`
+	PromptFilterCustomPatterns          *string  `json:"prompt_filter_custom_patterns"`
+	PromptFilterCustomPatternsExpected  *string  `json:"prompt_filter_custom_patterns_expected"`
+	PromptFilterDisabledPatterns        *string  `json:"prompt_filter_disabled_patterns"`
+	PromptFilterReviewEnabled           *bool    `json:"prompt_filter_review_enabled"`
+	PromptFilterReviewAPIKey            *string  `json:"prompt_filter_review_api_key"`
+	PromptFilterReviewBaseURL           *string  `json:"prompt_filter_review_base_url"`
+	PromptFilterReviewModel             *string  `json:"prompt_filter_review_model"`
+	PromptFilterReviewTimeoutSeconds    *int     `json:"prompt_filter_review_timeout_seconds"`
+	PromptFilterReviewFailClosed        *bool    `json:"prompt_filter_review_fail_closed"`
+	ClientCompatMode                    *string  `json:"client_compat_mode"`
+	CodexMinCLIVersion                  *string  `json:"codex_min_cli_version"`
+	CodexUserAgentConfig                *string  `json:"codex_user_agent_config"`
+	UsageLogMode                        *string  `json:"usage_log_mode"`
+	UsageLogBatchSize                   *int     `json:"usage_log_batch_size"`
+	UsageLogFlushIntervalSeconds        *int     `json:"usage_log_flush_interval_seconds"`
+	StreamFlushPolicy                   *string  `json:"stream_flush_policy"`
+	StreamFlushIntervalMS               *int     `json:"stream_flush_interval_ms"`
+	FirstTokenMode                      *string  `json:"first_token_mode"`
+	FirstTokenTimeoutSeconds            *int     `json:"first_token_timeout_seconds"`
+	BillingTierPolicy                   *string  `json:"billing_tier_policy"`
+	ShowFullUsageNumbers                *bool    `json:"show_full_usage_numbers"`
+	PublicKeyUsagePageEnabled           *bool    `json:"public_key_usage_page_enabled"`
+	PublicImageStudioPageEnabled        *bool    `json:"public_image_studio_page_enabled"`
+	PublicAccountPortalPageEnabled      *bool    `json:"public_account_portal_page_enabled"`
+	ImageStorageBackend                 *string  `json:"image_storage_backend"`
+	ImageS3Endpoint                     *string  `json:"image_s3_endpoint"`
+	ImageS3Region                       *string  `json:"image_s3_region"`
+	ImageS3Bucket                       *string  `json:"image_s3_bucket"`
+	ImageS3AccessKey                    *string  `json:"image_s3_access_key"`
+	ImageS3SecretKey                    *string  `json:"image_s3_secret_key"`
+	ImageS3Prefix                       *string  `json:"image_s3_prefix"`
+	ImageS3ForcePathStyle               *bool    `json:"image_s3_force_path_style"`
+	AutoPause5hThreshold                *float64 `json:"auto_pause_5h_threshold"`
+	AutoPause7dThreshold                *float64 `json:"auto_pause_7d_threshold"`
+	AutoPause5hGuardBandPercent         *float64 `json:"auto_pause_5h_guard_band_percent"`
+	AutoPause5hGuardConcurrency         *int     `json:"auto_pause_5h_guard_concurrency"`
+	SmartPacingEnabled                  *bool    `json:"smart_pacing_enabled"`
+	SmartPacingMinConcurrency           *int     `json:"smart_pacing_min_concurrency"`
+	SmartPacingWindows                  *string  `json:"smart_pacing_windows"`
+	IgnoreUsageLimitStatus              *bool    `json:"ignore_usage_limit_status"`
+	ResponseCacheLocalMaxBytes          *int64   `json:"response_cache_local_max_bytes"`
+	ResponseCacheLocalMaxEntryBytes     *int64   `json:"response_cache_local_max_entry_bytes"`
+	ResponseCacheReconstructMaxBytes    *int64   `json:"response_cache_reconstruct_max_bytes"`
+	ResponseCacheConfigGeneration       rawJSON  `json:"response_cache_config_generation"`
+}
+
+func updateSettingsHasFieldsOtherThanCustomPatterns(req updateSettingsReq) bool {
+	value := reflect.ValueOf(req)
+	typeOf := value.Type()
+	for index := 0; index < value.NumField(); index++ {
+		name := typeOf.Field(index).Name
+		if name == "PromptFilterCustomPatterns" || name == "PromptFilterCustomPatternsExpected" {
+			continue
+		}
+		if !value.Field(index).IsZero() {
+			return true
+		}
+	}
+	return false
+}
+
+type brandingResponse struct {
+	SiteName               string `json:"site_name"`
+	SiteLogo               string `json:"site_logo"`
+	BackgroundImage        string `json:"background_image"`
+	BackgroundOpacity      int    `json:"background_opacity"`
+	BackgroundBlur         int    `json:"background_blur"`
+	BackgroundGlassOpacity int    `json:"background_glass_opacity"`
+	BackgroundGlassBlur    int    `json:"background_glass_blur"`
+}
+
+const maxSiteLogoBytes = 600 * 1024
+const maxBackgroundImageBytes = 2 * 1024 * 1024
+const maxBackgroundVideoBytes = 40 * 1024 * 1024
+const maxBackgroundImageAssetUploadBytes = 20 * 1024 * 1024
+const maxBackgroundVideoAssetUploadBytes = 40 * 1024 * 1024
+const maxBackgroundAssetUploadBytes = maxBackgroundVideoAssetUploadBytes
+const maxSiteLogoURLChars = 4096
+const maxBackgroundImageURLChars = 20000
+const defaultBackgroundOpacity = 18
+const maxBackgroundBlur = 24
+const defaultBackgroundGlassOpacity = 58
+const defaultBackgroundGlassBlur = 5
+const maxBackgroundGlassBlur = 20
+const defaultBackgroundAssetDir = "/data/backgrounds"
+const backgroundAssetURLPrefix = "/p/backgrounds/"
+
+type brandingBackgroundConfig struct {
+	Image        string `json:"image"`
+	Opacity      int    `json:"opacity"`
+	Blur         int    `json:"blur"`
+	GlassOpacity int    `json:"glass_opacity"`
+	GlassBlur    int    `json:"glass_blur"`
+}
+
+type backgroundAssetUploadResponse struct {
+	URL      string `json:"url"`
+	Filename string `json:"filename"`
+	MimeType string `json:"mime_type"`
+	Bytes    int    `json:"bytes"`
+}
+
+func normalizeSiteLogo(value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", nil
+	}
+	lower := strings.ToLower(value)
+	switch {
+	case strings.HasPrefix(lower, "data:image/") && strings.Contains(lower, ";base64,"):
+		commaIndex := strings.Index(value, ",")
+		if commaIndex < 0 {
+			return "", fmt.Errorf("网站图标 data URL 格式无效")
+		}
+		decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(value[commaIndex+1:]))
+		if err != nil {
+			return "", fmt.Errorf("网站图标 base64 数据无效")
+		}
+		if len(decoded) > maxSiteLogoBytes {
+			return "", fmt.Errorf("网站图标不能超过 600KB")
+		}
+		return value, nil
+	case strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "http://"):
+		if len(value) > maxSiteLogoURLChars {
+			return "", fmt.Errorf("网站图标 URL 过长")
+		}
+		return value, nil
+	case strings.HasPrefix(value, "/") && !strings.HasPrefix(value, "//"):
+		if len(value) > maxSiteLogoURLChars {
+			return "", fmt.Errorf("网站图标路径过长")
+		}
+		return value, nil
+	default:
+		return "", fmt.Errorf("网站图标仅支持 http(s) URL、站内路径或 data:image base64")
+	}
+}
+
+func normalizeBackgroundImage(value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", nil
+	}
+	lower := strings.ToLower(value)
+	switch {
+	case strings.HasPrefix(lower, "data:image/") && strings.Contains(lower, ";base64,"):
+		commaIndex := strings.Index(value, ",")
+		if commaIndex < 0 {
+			return "", fmt.Errorf("背景图 data URL 格式无效")
+		}
+		decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(value[commaIndex+1:]))
+		if err != nil {
+			return "", fmt.Errorf("背景图 base64 数据无效")
+		}
+		if len(decoded) > maxBackgroundImageBytes {
+			return "", fmt.Errorf("背景图不能超过 2MB")
+		}
+		return value, nil
+	case strings.HasPrefix(lower, "data:video/mp4") && strings.Contains(lower, ";base64,"):
+		commaIndex := strings.Index(value, ",")
+		if commaIndex < 0 {
+			return "", fmt.Errorf("动态壁纸 data URL 格式无效")
+		}
+		decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(value[commaIndex+1:]))
+		if err != nil {
+			return "", fmt.Errorf("动态壁纸 base64 数据无效")
+		}
+		if len(decoded) > maxBackgroundVideoBytes {
+			return "", fmt.Errorf("动态壁纸不能超过 40MB")
+		}
+		return value, nil
+	case strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "http://"):
+		if len(value) > maxBackgroundImageURLChars {
+			return "", fmt.Errorf("背景图 URL 过长")
+		}
+		return value, nil
+	case strings.HasPrefix(value, "/") && !strings.HasPrefix(value, "//"):
+		if len(value) > maxBackgroundImageURLChars {
+			return "", fmt.Errorf("背景图路径过长")
+		}
+		return value, nil
+	default:
+		return "", fmt.Errorf("背景仅支持 http(s) URL、站内路径、data:image base64 或 data:video/mp4 base64")
+	}
+}
+
+func backgroundAssetDir() string {
+	if dir := strings.TrimSpace(os.Getenv("BACKGROUND_ASSET_DIR")); dir != "" {
+		return dir
+	}
+	if dir := strings.TrimSpace(os.Getenv("IMAGE_ASSET_DIR")); dir != "" {
+		clean := filepath.Clean(dir)
+		parent := filepath.Dir(clean)
+		if parent != "." && parent != string(os.PathSeparator) {
+			return filepath.Join(parent, "backgrounds")
+		}
+		return filepath.Join(clean, "backgrounds")
+	}
+	if dbPath := strings.TrimSpace(os.Getenv("DATABASE_PATH")); dbPath != "" {
+		return filepath.Join(filepath.Dir(dbPath), "backgrounds")
+	}
+	return defaultBackgroundAssetDir
+}
+
+func backgroundAssetPath(filename string) (string, bool) {
+	name := filepath.Base(strings.TrimSpace(filename))
+	if name == "" || name == "." || name != strings.TrimSpace(filename) {
+		return "", false
+	}
+	dir, err := filepath.Abs(backgroundAssetDir())
+	if err != nil {
+		return "", false
+	}
+	full, err := filepath.Abs(filepath.Join(dir, name))
+	if err != nil {
+		return "", false
+	}
+	rel, err := filepath.Rel(dir, full)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "", false
+	}
+	return full, true
+}
+
+func backgroundAssetURL(filename string) string {
+	return backgroundAssetURLPrefix + filename
+}
+
+func validateConnectionTestContent(content string) (string, error) {
+	normalized := auth.NormalizeTestContent(content)
+	if len([]rune(normalized)) > auth.MaxTestContentRunes {
+		return "", fmt.Errorf("test_content 不能超过 %d 个字符", auth.MaxTestContentRunes)
+	}
+	return normalized, nil
+}
+
+func randomBackgroundAssetFilename(ext string) string {
+	ext = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(ext)), ".")
+	if ext == "" {
+		ext = "bin"
+	}
+	b := make([]byte, 10)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("%d.%s", time.Now().UnixNano(), ext)
+	}
+	return fmt.Sprintf("%d-%s.%s", time.Now().UnixNano(), hex.EncodeToString(b), ext)
+}
+
+func declaredBackgroundMediaType(filename, contentType string) string {
+	contentType = strings.ToLower(strings.TrimSpace(strings.Split(contentType, ";")[0]))
+	switch contentType {
+	case "image/png", "image/jpeg", "image/jpg", "image/webp", "image/svg+xml", "video/mp4":
+		if contentType == "image/jpg" {
+			return "image/jpeg"
+		}
+		return contentType
+	}
+	switch strings.ToLower(filepath.Ext(filename)) {
+	case ".png":
+		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".webp":
+		return "image/webp"
+	case ".svg":
+		return "image/svg+xml"
+	case ".mp4":
+		return "video/mp4"
+	default:
+		if byExt := mime.TypeByExtension(strings.ToLower(filepath.Ext(filename))); byExt != "" {
+			return strings.ToLower(strings.TrimSpace(strings.Split(byExt, ";")[0]))
+		}
+		return ""
+	}
+}
+
+func looksLikeSVG(data []byte) bool {
+	sample := strings.ToLower(string(data))
+	return strings.Contains(sample, "<svg") && !strings.Contains(sample, "<script")
+}
+
+func looksLikeWebP(data []byte) bool {
+	return len(data) >= 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WEBP"
+}
+
+func looksLikeMP4(data []byte) bool {
+	return len(data) >= 12 && string(data[4:8]) == "ftyp"
+}
+
+func normalizeBackgroundUploadMedia(filename, contentType string, data []byte) (string, string, error) {
+	if len(data) == 0 {
+		return "", "", fmt.Errorf("背景文件为空")
+	}
+	declared := declaredBackgroundMediaType(filename, contentType)
+	detected := strings.ToLower(strings.TrimSpace(strings.Split(http.DetectContentType(data), ";")[0]))
+	switch detected {
+	case "image/png":
+		return "image/png", "png", nil
+	case "image/jpeg":
+		return "image/jpeg", "jpg", nil
+	case "image/webp":
+		return "image/webp", "webp", nil
+	}
+	switch declared {
+	case "image/webp":
+		if looksLikeWebP(data) {
+			return "image/webp", "webp", nil
+		}
+	case "image/svg+xml":
+		if looksLikeSVG(data) {
+			return "image/svg+xml", "svg", nil
+		}
+	case "video/mp4":
+		if looksLikeMP4(data) {
+			return "video/mp4", "mp4", nil
+		}
+	}
+	return "", "", fmt.Errorf("背景仅支持 PNG、JPG、WebP、SVG 或 MP4")
+}
+
+func backgroundUploadLimitBytes(mimeType string) int {
+	if mimeType == "video/mp4" {
+		return maxBackgroundVideoAssetUploadBytes
+	}
+	return maxBackgroundImageAssetUploadBytes
+}
+
+func backgroundUploadTooLargeMessage(mimeType string) string {
+	if mimeType == "video/mp4" {
+		return "MP4 动态壁纸不能超过 40MB"
+	}
+	return "背景图片不能超过 20MB"
+}
+
+func (h *Handler) UploadBackgroundAsset(c *gin.Context) {
+	fh, err := c.FormFile("file")
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "请选择背景文件")
+		return
+	}
+	if fh.Size <= 0 {
+		writeError(c, http.StatusBadRequest, "背景文件为空")
+		return
+	}
+	if fh.Size > maxBackgroundAssetUploadBytes {
+		writeError(c, http.StatusBadRequest, "背景文件不能超过 40MB")
+		return
+	}
+	file, err := fh.Open()
+	if err != nil {
+		writeInternalError(c, err)
+		return
+	}
+	defer file.Close()
+
+	data, err := io.ReadAll(io.LimitReader(file, maxBackgroundAssetUploadBytes+1))
+	if err != nil {
+		writeInternalError(c, err)
+		return
+	}
+	if len(data) > maxBackgroundAssetUploadBytes {
+		writeError(c, http.StatusBadRequest, "背景文件不能超过 40MB")
+		return
+	}
+	mimeType, ext, err := normalizeBackgroundUploadMedia(fh.Filename, fh.Header.Get("Content-Type"), data)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(data) > backgroundUploadLimitBytes(mimeType) {
+		writeError(c, http.StatusBadRequest, backgroundUploadTooLargeMessage(mimeType))
+		return
+	}
+
+	if err := os.MkdirAll(backgroundAssetDir(), 0o755); err != nil {
+		writeInternalError(c, fmt.Errorf("创建背景目录失败: %w", err))
+		return
+	}
+	filename := randomBackgroundAssetFilename(ext)
+	fullPath, ok := backgroundAssetPath(filename)
+	if !ok {
+		writeInternalError(c, fmt.Errorf("背景文件路径无效"))
+		return
+	}
+	if err := os.WriteFile(fullPath, data, 0o644); err != nil {
+		writeInternalError(c, fmt.Errorf("保存背景文件失败: %w", err))
+		return
+	}
+
+	c.JSON(http.StatusOK, backgroundAssetUploadResponse{
+		URL:      backgroundAssetURL(filename),
+		Filename: filename,
+		MimeType: mimeType,
+		Bytes:    len(data),
+	})
+}
+
+func (h *Handler) GetBackgroundAssetFile(c *gin.Context) {
+	fullPath, ok := backgroundAssetPath(c.Param("filename"))
+	if !ok {
+		writeError(c, http.StatusNotFound, "背景文件不存在")
+		return
+	}
+	info, err := os.Stat(fullPath)
+	if err != nil || info.IsDir() {
+		writeError(c, http.StatusNotFound, "背景文件不存在")
+		return
+	}
+	c.Header("Cache-Control", "public, max-age=31536000, immutable")
+	c.File(fullPath)
+}
+
+func normalizeBackgroundOpacity(value int) int {
+	if value < 0 {
+		return 0
+	}
+	if value > 100 {
+		return 100
+	}
+	return value
+}
+
+func normalizeBackgroundBlur(value int) int {
+	if value < 0 {
+		return 0
+	}
+	if value > maxBackgroundBlur {
+		return maxBackgroundBlur
+	}
+	return value
+}
+
+func normalizeBackgroundGlassOpacity(value int) int {
+	if value < 0 {
+		return 0
+	}
+	if value > 100 {
+		return 100
+	}
+	return value
+}
+
+func normalizeBackgroundGlassBlur(value int) int {
+	if value < 0 {
+		return 0
+	}
+	if value > maxBackgroundGlassBlur {
+		return maxBackgroundGlassBlur
+	}
+	return value
+}
+
+func normalizeBackgroundConfig(cfg brandingBackgroundConfig) brandingBackgroundConfig {
+	image, err := normalizeBackgroundImage(cfg.Image)
+	if err != nil {
+		image = ""
+	}
+	opacity := normalizeBackgroundOpacity(cfg.Opacity)
+	if opacity == 0 && strings.TrimSpace(image) != "" && cfg.Opacity == 0 {
+		opacity = 0
+	}
+	return brandingBackgroundConfig{
+		Image:        image,
+		Opacity:      opacity,
+		Blur:         normalizeBackgroundBlur(cfg.Blur),
+		GlassOpacity: normalizeBackgroundGlassOpacity(cfg.GlassOpacity),
+		GlassBlur:    normalizeBackgroundGlassBlur(cfg.GlassBlur),
+	}
+}
+
+func defaultBackgroundConfig() brandingBackgroundConfig {
+	return brandingBackgroundConfig{
+		Opacity:      defaultBackgroundOpacity,
+		GlassOpacity: defaultBackgroundGlassOpacity,
+		GlassBlur:    defaultBackgroundGlassBlur,
+	}
+}
+
+func decodeBackgroundConfig(raw string) brandingBackgroundConfig {
+	cfg := defaultBackgroundConfig()
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return cfg
+	}
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		return defaultBackgroundConfig()
+	}
+	return normalizeBackgroundConfig(cfg)
+}
+
+// encodeGrokConfig 把 Grok 会话粘性模式 + 定期探测 + 限流重试配置编码成 grok_config JSON 落库。
+func encodeGrokConfig(affinityMode string, probeEnabled bool, probeIntervalMinutes int, maxRateLimitRetries int, oauthClientID string) string {
+	mode := strings.TrimSpace(affinityMode)
+	switch mode {
+	case auth.AffinityModeFollow, auth.AffinityModeBounded, auth.AffinityModeOff, auth.AffinityModeStrict:
+	default:
+		mode = auth.AffinityModeStrict
+	}
+	if probeIntervalMinutes <= 0 {
+		probeIntervalMinutes = auth.GrokProbeDefaultIntervalMinutes
+	}
+	if probeIntervalMinutes < auth.GrokProbeMinIntervalMinutes {
+		probeIntervalMinutes = auth.GrokProbeMinIntervalMinutes
+	}
+	if maxRateLimitRetries < 0 {
+		maxRateLimitRetries = 0
+	}
+	b, err := json.Marshal(map[string]any{
+		"affinity_mode":          mode,
+		"probe_enabled":          probeEnabled,
+		"probe_interval_minutes": probeIntervalMinutes,
+		"max_rate_limit_retries": maxRateLimitRetries,
+		"oauth_client_id":        auth.NormalizeGrokOAuthClientID(oauthClientID),
+	})
+	if err != nil {
+		return `{"affinity_mode":"strict"}`
+	}
+	return string(b)
+}
+
+func encodeBackgroundConfig(cfg brandingBackgroundConfig) string {
+	cfg = normalizeBackgroundConfig(cfg)
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		return "{}"
+	}
+	return string(data)
+}
+
+func brandingFromSettings(settings *database.SystemSettings) brandingResponse {
+	resp := brandingResponse{SiteName: database.DefaultSiteName}
+	bg := defaultBackgroundConfig()
+	if settings == nil {
+		resp.BackgroundOpacity = bg.Opacity
+		resp.BackgroundGlassOpacity = bg.GlassOpacity
+		resp.BackgroundGlassBlur = bg.GlassBlur
+		return resp
+	}
+	resp.SiteName = database.NormalizeSiteName(settings.SiteName)
+	resp.SiteLogo = strings.TrimSpace(settings.SiteLogo)
+	bg = decodeBackgroundConfig(settings.BackgroundConfig)
+	resp.BackgroundImage = bg.Image
+	resp.BackgroundOpacity = bg.Opacity
+	resp.BackgroundBlur = bg.Blur
+	resp.BackgroundGlassOpacity = bg.GlassOpacity
+	resp.BackgroundGlassBlur = bg.GlassBlur
+	return resp
+}
+
+// GetBranding 获取公开站点品牌配置（无需管理密钥）。
+func (h *Handler) GetBranding(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
+	defer cancel()
+	settings, err := h.db.GetSystemSettings(ctx)
+	if err != nil {
+		log.Printf("读取站点品牌配置失败: %v", err)
+		c.JSON(http.StatusOK, brandingFromSettings(nil))
+		return
+	}
+	c.JSON(http.StatusOK, brandingFromSettings(settings))
+}
+
+// GetSettings 获取当前系统设置
+// GetObservedInstructions 返回最近观测到的客户端透传 instructions 样本，
+// 供管理端在配置 payload 重写规则时查看客户端实际发来的系统提示词原文。
+func (h *Handler) GetObservedInstructions(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"samples": proxy.ObservedInstructions()})
+}
+
+func (h *Handler) GetSettings(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
+	defer cancel()
+	cacheSettingsStore := h.cacheSettingsStore()
+	if cacheSettingsStore == nil {
+		writeError(c, http.StatusInternalServerError, "响应缓存设置存储不可用")
+		return
+	}
+	responseCacheSettings, err := cacheSettingsStore.GetResponseCacheSettings(ctx)
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, "读取响应缓存设置失败："+err.Error())
+		return
+	}
+	dbSettings, _ := h.db.GetSystemSettings(ctx)
+	_, adminAuthSource := h.resolveAdminSecret(c.Request.Context())
+	adminSecret := ""
+	var resinURL, resinPlatformName string
+	branding := brandingFromSettings(dbSettings)
+	showFullUsageNumbers := false
+	publicKeyUsagePageEnabled := true
+	publicImageStudioPageEnabled := true
+	publicAccountPortalPageEnabled := false
+	if dbSettings != nil && adminAuthSource != "env" {
+		adminSecret = dbSettings.AdminSecret
+	}
+	if dbSettings != nil {
+		resinURL = dbSettings.ResinURL
+		resinPlatformName = dbSettings.ResinPlatformName
+		showFullUsageNumbers = dbSettings.ShowFullUsageNumbers
+		publicKeyUsagePageEnabled = dbSettings.PublicKeyUsagePageEnabled
+		publicImageStudioPageEnabled = dbSettings.PublicImageStudioPageEnabled
+		publicAccountPortalPageEnabled = dbSettings.PublicAccountPortalPageEnabled
+	}
+	promptFilterCfg := h.store.GetPromptFilterConfig()
+	promptFilterAdvancedRaw := h.store.GetPromptFilterAdvancedConfig()
+	if dbSettings != nil {
+		if document, err := promptfilter.ParseAdvancedConfigDocument(dbSettings.PromptFilterAdvancedConfig); err == nil {
+			promptFilterAdvancedRaw = document.Raw
+		}
+	}
+	runtimeCfg := proxy.CurrentRuntimeSettings()
+	autoResetCreditsEnabled := runtimeCfg.AutoResetCreditsEnabled
+	autoResetCreditsBeforeExpiryMin := runtimeCfg.AutoResetCreditsBeforeExpiryMin
+	// uTLS 优雅关闭等待上限（issue #446）：与自动消费同款，数据库是多实例下的权威来源。
+	utlsShutdownTimeoutMinutes := runtimeCfg.UTLSShutdownTimeoutMin
+	if dbSettings != nil {
+		autoResetCreditsEnabled = dbSettings.AutoResetCreditsEnabled
+		autoResetCreditsBeforeExpiryMin = dbSettings.AutoResetCreditsBeforeExpiryMin
+		utlsShutdownTimeoutMinutes = database.NormalizeUTLSShutdownTimeoutMinutes(dbSettings.UTLSShutdownTimeoutMinutes)
+	}
+	imgCfg := imagestore.CurrentConfig()
+	imgPrefix := strings.TrimSuffix(imgCfg.Prefix, "/")
+	bgCfg := defaultBackgroundConfig()
+	if dbSettings != nil {
+		bgCfg = decodeBackgroundConfig(dbSettings.BackgroundConfig)
+	}
+	c.JSON(http.StatusOK, settingsResponse{
+		SiteName:                            branding.SiteName,
+		SiteLogo:                            branding.SiteLogo,
+		BackgroundImage:                     bgCfg.Image,
+		BackgroundOpacity:                   bgCfg.Opacity,
+		BackgroundBlur:                      bgCfg.Blur,
+		BackgroundGlassOpacity:              bgCfg.GlassOpacity,
+		BackgroundGlassBlur:                 bgCfg.GlassBlur,
+		MaxConcurrency:                      h.store.GetMaxConcurrency(),
+		GlobalRPM:                           h.rateLimiter.GetRPM(),
+		TestModel:                           h.store.GetTestModel(),
+		TestContent:                         h.store.GetTestContent(),
+		TestConcurrency:                     h.store.GetTestConcurrency(),
+		ResponseCacheLocalMaxBytes:          responseCacheSettings.LocalMaxBytes,
+		ResponseCacheLocalMaxEntryBytes:     responseCacheSettings.LocalMaxEntryBytes,
+		ResponseCacheReconstructMaxBytes:    responseCacheSettings.ReconstructMaxBytes,
+		ResponseCacheConfigGeneration:       responseCacheSettings.Generation,
+		BackgroundRefreshIntervalMinutes:    h.store.GetBackgroundRefreshIntervalMinutes(),
+		UsageProbeMaxAgeMinutes:             h.store.GetUsageProbeMaxAgeMinutes(),
+		UsageProbeConcurrency:               h.store.GetUsageProbeConcurrency(),
+		UsageProbeResponsesFallbackEnabled:  h.store.UsageProbeResponsesFallbackEnabled(),
+		RecoveryProbeIntervalMinutes:        h.store.GetRecoveryProbeIntervalMinutes(),
+		LazyMode:                            h.store.GetLazyMode(),
+		ProxyURL:                            h.store.GetProxyURL(),
+		PgMaxConns:                          h.pgMaxConns,
+		RedisPoolSize:                       h.redisPoolSize,
+		AutoCleanUnauthorized:               h.store.GetAutoCleanUnauthorized(),
+		AutoCleanRateLimited:                h.store.GetAutoCleanRateLimited(),
+		AdminSecret:                         adminSecret,
+		AdminAuthSource:                     adminAuthSource,
+		AutoCleanFullUsage:                  h.store.GetAutoCleanFullUsage(),
+		AutoCleanError:                      h.store.GetAutoCleanError(),
+		AutoCleanExpired:                    h.store.GetAutoCleanExpired(),
+		AutoResetCreditsEnabled:             autoResetCreditsEnabled,
+		AutoResetCreditsBeforeExpiryMin:     autoResetCreditsBeforeExpiryMin,
+		ProxyPoolEnabled:                    h.store.GetProxyPoolEnabled(),
+		FastSchedulerEnabled:                h.store.FastSchedulerEnabled(),
+		CodexForceWebsocket:                 h.store.CodexForceWebsocket(),
+		CodexWSWeakNetworkMode:              runtimeCfg.CodexWSWeakNetworkMode,
+		CodexWSKeepaliveEnabled:             h.store.CodexWSKeepaliveEnabled(),
+		CodexWSKeepaliveIntervalSec:         h.store.CodexWSKeepaliveIntervalSec(),
+		CodexWSHideUpstreamErrors:           h.store.CodexWSHideUpstreamErrors(),
+		CodexWSSilentRetryEnabled:           h.store.CodexWSSilentRetryEnabled(),
+		CodexWSSilentMaxRetries:             h.store.CodexWSSilentMaxRetries(),
+		CodexWSSizeRouterEnabled:            h.store.CodexWSSizeRouterEnabled(),
+		CodexWSBusyAcquireMaxWaitSec:        h.store.CodexWSBusyAcquireMaxWaitSec(),
+		CodexWSBusyOverflowEnabled:          h.store.CodexWSBusyOverflowEnabled(),
+		CodexWSBusyPatienceSec:              h.store.CodexWSBusyPatienceSec(),
+		OverflowAutoCompactEnabled:          h.store.OverflowAutoCompactEnabled(),
+		CodexPreflightSSEPassthroughEnabled: h.store.CodexPreflightSSEPassthroughEnabled(),
+		FirstTokenExcludesWsAcquire:         h.store.FirstTokenExcludesWsAcquire(),
+		CodexContinueThinkingEnabled:        h.store.CodexContinueThinkingEnabled(),
+		CodexContinueMaxRounds:              h.store.CodexContinueMaxRounds(),
+		UTLSShutdownTimeoutMinutes:          utlsShutdownTimeoutMinutes,
+		CodexCLIVersionSyncEnabled:          h.store.CodexCLIVersionSyncEnabled(),
+		CodexCLIVersionSyncIntervalHours:    h.store.CodexCLIVersionSyncIntervalHours(),
+		CodexSyncedCLIVersion:               proxy.CurrentRuntimeSettings().CodexSyncedCLIVersion,
+		SchedulerMode:                       h.store.GetSchedulerMode(),
+		AffinityMode:                        h.store.GetAffinityMode(),
+		GrokAffinityMode:                    h.store.GetGrokAffinityMode(),
+		GrokProbeEnabled:                    h.store.GrokProbeEnabled(),
+		GrokProbeIntervalMinutes:            h.store.GrokProbeIntervalMinutes(),
+		GrokMaxRateLimitRetries:             h.store.GrokMaxRateLimitRetries(),
+		GrokOAuthClientID:                   auth.ConfiguredGrokOAuthClientID(),
+		GrokOAuthClientIDEnvOverride:        auth.GrokOAuthClientIDFromEnv() != "",
+		GrokOAuthClientIDEffective:          auth.EffectiveGrokOAuthClientID(),
+		MaxRetries:                          h.store.GetMaxRetries(),
+		MaxRateLimitRetries:                 h.store.GetMaxRateLimitRetries(),
+		RetryIntervalMS:                     h.store.GetRetryIntervalMS(),
+		TransportRetryPolicy:                h.store.GetTransportRetryPolicy(),
+		AllowRemoteMigration:                h.store.GetAllowRemoteMigration() && adminAuthSource != "disabled",
+		DatabaseDriver:                      h.databaseDriver,
+		DatabaseLabel:                       h.databaseLabel,
+		CacheDriver:                         h.cacheDriver,
+		CacheLabel:                          h.cacheLabel,
+		ModelMapping:                        h.store.GetModelMapping(),
+		CodexModelMapping:                   h.store.GetCodexModelMapping(),
+		PayloadRules:                        h.store.GetPayloadRules(),
+		ReasoningEffortModels:               h.store.GetReasoningEffortModels(),
+		ResinURL:                            resinURL,
+		ResinPlatformName:                   resinPlatformName,
+		PromptFilterEnabled:                 promptFilterCfg.Enabled,
+		PromptFilterMode:                    promptFilterCfg.Mode,
+		PromptFilterThreshold:               promptFilterCfg.Threshold,
+		PromptFilterStrictThreshold:         promptFilterCfg.StrictThreshold,
+		PromptFilterStrictTerminalEnabled:   promptFilterCfg.StrictTerminalEnabled,
+		PromptFilterAdvancedConfig:          promptFilterAdvancedRaw,
+		PromptFilterLogMatches:              promptFilterCfg.LogMatches,
+		PromptFilterMaxTextLength:           promptFilterCfg.MaxTextLength,
+		PromptFilterSensitiveWords:          promptFilterCfg.SensitiveWords,
+		PromptFilterCustomPatterns:          promptfilter.MarshalCustomPatterns(promptFilterCfg.CustomPatterns),
+		PromptFilterDisabledPatterns:        promptfilter.MarshalDisabledPatterns(promptFilterCfg.DisabledPatterns),
+		PromptFilterReviewEnabled:           promptFilterCfg.Review.Enabled,
+		PromptFilterReviewAPIKeyConfigured:  promptFilterCfg.Review.APIKey != "",
+		PromptFilterReviewAPIKeyCount:       len(promptFilterCfg.Review.APIKeyList()),
+		PromptFilterReviewBaseURL:           promptFilterCfg.Review.BaseURL,
+		PromptFilterReviewModel:             promptFilterCfg.Review.Model,
+		PromptFilterReviewTimeoutSeconds:    promptFilterCfg.Review.TimeoutSeconds,
+		PromptFilterReviewFailClosed:        promptFilterCfg.Review.FailClosed,
+		ClientCompatMode:                    runtimeCfg.ClientCompatMode,
+		CodexMinCLIVersion:                  runtimeCfg.CodexMinCLIVersion,
+		CodexUserAgentConfig:                runtimeCfg.CodexUserAgentConfig,
+		UsageLogMode:                        h.db.GetUsageLogMode(),
+		UsageLogBatchSize:                   h.db.GetUsageLogBatchSize(),
+		UsageLogFlushIntervalSeconds:        h.db.GetUsageLogFlushIntervalSeconds(),
+		StreamFlushPolicy:                   runtimeCfg.StreamFlushPolicy,
+		StreamFlushIntervalMS:               runtimeCfg.StreamFlushIntervalMS,
+		FirstTokenMode:                      runtimeCfg.FirstTokenMode,
+		FirstTokenTimeoutSeconds:            runtimeCfg.FirstTokenTimeoutSec,
+		BillingTierPolicy:                   runtimeCfg.BillingTierPolicy,
+		ShowFullUsageNumbers:                showFullUsageNumbers,
+		PublicKeyUsagePageEnabled:           publicKeyUsagePageEnabled,
+		PublicImageStudioPageEnabled:        publicImageStudioPageEnabled,
+		PublicAccountPortalPageEnabled:      publicAccountPortalPageEnabled,
+		ImageStorageBackend:                 imgCfg.Backend,
+		ImageS3Endpoint:                     imgCfg.Endpoint,
+		ImageS3Region:                       imgCfg.Region,
+		ImageS3Bucket:                       imgCfg.Bucket,
+		ImageS3AccessKey:                    imgCfg.AccessKey,
+		ImageS3SecretKey:                    imgCfg.SecretKey,
+		ImageS3Prefix:                       imgPrefix,
+		ImageS3ForcePathStyle:               imgCfg.ForcePathStyle,
+		AutoPause5hThreshold:                h.store.GetGlobalAutoPause5hThreshold(),
+		AutoPause7dThreshold:                h.store.GetGlobalAutoPause7dThreshold(),
+		AutoPause5hGuardBandPercent:         h.store.GetAutoPause5hGuardBandPercent(),
+		AutoPause5hGuardConcurrency:         h.store.GetAutoPause5hGuardConcurrency(),
+		SmartPacingEnabled:                  h.store.GetSmartPacingEnabled(),
+		SmartPacingMinConcurrency:           h.store.GetSmartPacingMinConcurrency(),
+		SmartPacingWindows:                  h.store.GetSmartPacingWindows(),
+		IgnoreUsageLimitStatus:              h.store.IgnoreUsageLimitStatus(),
+	})
+}
+
+func promptFilterCustomPatternSnapshotsEquivalent(leftRaw, rightRaw string) bool {
+	var leftUnknown, rightUnknown []map[string]any
+	if json.Unmarshal([]byte(leftRaw), &leftUnknown) != nil || json.Unmarshal([]byte(rightRaw), &rightUnknown) != nil || len(leftUnknown) != len(rightUnknown) {
+		return false
+	}
+	knownFields := []string{
+		"name", "pattern", "weight", "category", "strict", "signal_only", "enabled",
+		"all_patterns", "any_patterns", "exclude_patterns", "min_matches",
+	}
+	for index := range leftUnknown {
+		for _, field := range knownFields {
+			delete(leftUnknown[index], field)
+			delete(rightUnknown[index], field)
+		}
+		if !reflect.DeepEqual(leftUnknown[index], rightUnknown[index]) {
+			return false
+		}
+	}
+	left, leftErr := promptfilter.ParseCustomPatterns(leftRaw)
+	right, rightErr := promptfilter.ParseCustomPatterns(rightRaw)
+	if leftErr != nil || rightErr != nil || len(left) != len(right) {
+		return false
+	}
+	// Omitted enabled and explicit true are the same active runtime rule.
+	for index := range left {
+		if left[index].Enabled != nil && *left[index].Enabled {
+			left[index].Enabled = nil
+		}
+		if right[index].Enabled != nil && *right[index].Enabled {
+			right[index].Enabled = nil
+		}
+	}
+	return promptfilter.MarshalCustomPatterns(left) == promptfilter.MarshalCustomPatterns(right)
+}
+
+func (h *Handler) updatePromptFilterCustomPatterns(c *gin.Context, patterns []promptfilter.PatternConfig, expectedRaw string) {
+	ctx := c.Request.Context()
+	persisted, err := h.db.GetSystemSettings(ctx)
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, "读取现有 Prompt 自定义规则失败："+err.Error())
+		return
+	}
+	persistedRaw := "[]"
+	if persisted != nil {
+		persistedRaw = strings.TrimSpace(persisted.PromptFilterCustomPatterns)
+		if persistedRaw == "" {
+			persistedRaw = "[]"
+		}
+	}
+	if _, err := promptfilter.ParseCustomPatterns(persistedRaw); err != nil {
+		writeError(c, http.StatusInternalServerError, "数据库中的 Prompt 自定义规则无效，请先修复持久化配置")
+		return
+	}
+	expectedForCAS := strings.TrimSpace(expectedRaw)
+	if expectedForCAS == "" {
+		expectedForCAS = "[]"
+	}
+	// The settings response exposes canonical runtime JSON, while an older
+	// database may still contain equivalent pretty-printed JSON. Compare
+	// against the exact persisted bytes only when both decode to the same
+	// ordered snapshot; a real semantic difference must remain a conflict.
+	if promptFilterCustomPatternSnapshotsEquivalent(persistedRaw, expectedForCAS) {
+		expectedForCAS = persistedRaw
+	}
+	replacement := promptfilter.MarshalCustomPatterns(patterns)
+	swapped, err := h.db.CompareAndSwapPromptFilterCustomPatterns(ctx, expectedForCAS, replacement)
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, "保存 Prompt 自定义规则失败："+err.Error())
+		return
+	}
+	if !swapped {
+		// Refresh this replica before returning 409 so the frontend's immediate
+		// reload sees the authoritative snapshot without waiting for the periodic
+		// multi-replica synchronizer.
+		if latest, readErr := h.db.GetSystemSettings(ctx); readErr == nil && latest != nil {
+			if latestPatterns, parseErr := promptfilter.ParseCustomPatterns(latest.PromptFilterCustomPatterns); parseErr == nil {
+				latestCfg := h.store.GetPromptFilterConfig()
+				latestCfg.CustomPatterns = latestPatterns
+				h.store.SetPromptFilterConfig(latestCfg)
+			} else {
+				log.Printf("Prompt 自定义规则冲突后无法解析数据库快照: %v", parseErr)
+			}
+		} else if readErr != nil {
+			log.Printf("Prompt 自定义规则冲突后无法刷新数据库快照: %v", readErr)
+		}
+		writeError(c, http.StatusConflict, "Prompt 自定义规则已被其他页面或实例更新，请刷新后重试")
+		return
+	}
+	latestCfg := h.store.GetPromptFilterConfig()
+	latestCfg.CustomPatterns = patterns
+	h.store.SetPromptFilterConfig(latestCfg)
+	log.Printf("设置已更新: prompt_filter custom_patterns=%d", len(patterns))
+	h.GetSettings(c)
+}
+
+// UpdateSettings 更新系统设置（实时生效）
+func (h *Handler) UpdateSettings(c *gin.Context) {
+	var req updateSettingsReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if req.PromptFilterCustomPatternsExpected != nil && req.PromptFilterCustomPatterns == nil {
+		writeError(c, http.StatusBadRequest, "Prompt 自定义规则版本快照不能单独提交")
+		return
+	}
+	if req.PromptFilterCustomPatterns != nil && updateSettingsHasFieldsOtherThanCustomPatterns(req) {
+		writeError(c, http.StatusBadRequest, "Prompt 自定义规则必须单独保存，请刷新后从规则页面重试")
+		return
+	}
+	h.settingsUpdateMu.Lock()
+	defer h.settingsUpdateMu.Unlock()
+	if req.ResponseCacheConfigGeneration != nil {
+		writeError(c, http.StatusBadRequest, "response_cache_config_generation 为只读字段")
+		return
+	}
+	var submittedPromptFilterCustomPatterns []promptfilter.PatternConfig
+	var promptFilterPatternQuarantines []promptfilter.PatternQuarantine
+	var expectedPromptFilterCustomPatterns string
+	if req.PromptFilterCustomPatterns != nil {
+		patterns, err := promptfilter.ParseCustomPatterns(*req.PromptFilterCustomPatterns)
+		if err != nil {
+			writeError(c, http.StatusBadRequest, "Prompt 检查自定义规则 JSON 无效: "+err.Error())
+			return
+		}
+		if err := promptfilter.ValidateCustomPatterns(patterns); err != nil {
+			writeError(c, http.StatusBadRequest, "Prompt 检查自定义规则未通过安全校验: "+err.Error())
+			return
+		}
+		submittedPromptFilterCustomPatterns = patterns
+		if req.PromptFilterCustomPatternsExpected == nil {
+			writeError(c, http.StatusConflict, "Prompt 自定义规则缺少版本快照，请刷新页面后重试")
+			return
+		}
+		expectedPromptFilterCustomPatterns = strings.TrimSpace(*req.PromptFilterCustomPatternsExpected)
+		if expectedPromptFilterCustomPatterns == "" {
+			expectedPromptFilterCustomPatterns = "[]"
+		}
+		if _, err := promptfilter.ParseCustomPatterns(expectedPromptFilterCustomPatterns); err != nil {
+			writeError(c, http.StatusBadRequest, "Prompt 自定义规则版本快照无效: "+err.Error())
+			return
+		}
+		h.updatePromptFilterCustomPatterns(c, submittedPromptFilterCustomPatterns, expectedPromptFilterCustomPatterns)
+		return
+	}
+	if req.AutoPause5hThreshold != nil {
+		if err := validateAutoPauseThreshold("auto_pause_5h_threshold", *req.AutoPause5hThreshold); err != nil {
+			writeError(c, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if req.AutoPause7dThreshold != nil {
+		if err := validateAutoPauseThreshold("auto_pause_7d_threshold", *req.AutoPause7dThreshold); err != nil {
+			writeError(c, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
+	if req.AutoPause5hGuardBandPercent != nil {
+		if *req.AutoPause5hGuardBandPercent < 0 || *req.AutoPause5hGuardBandPercent > 100 {
+			writeError(c, http.StatusBadRequest, "auto_pause_5h_guard_band_percent 需在 0 到 100 之间")
+			return
+		}
+	}
+	if req.AutoPause5hGuardConcurrency != nil {
+		if *req.AutoPause5hGuardConcurrency < 0 || *req.AutoPause5hGuardConcurrency > 1000 {
+			writeError(c, http.StatusBadRequest, "auto_pause_5h_guard_concurrency 需在 0 到 1000 之间")
+			return
+		}
+	}
+	if req.SmartPacingMinConcurrency != nil {
+		if *req.SmartPacingMinConcurrency < 1 || *req.SmartPacingMinConcurrency > 1000 {
+			writeError(c, http.StatusBadRequest, "smart_pacing_min_concurrency 需在 1 到 1000 之间")
+			return
+		}
+	}
+	if req.SmartPacingWindows != nil {
+		switch strings.ToLower(strings.TrimSpace(*req.SmartPacingWindows)) {
+		case "5h,7d", "7d,5h", "5h", "7d", "":
+		default:
+			writeError(c, http.StatusBadRequest, "smart_pacing_windows 仅支持 5h,7d / 5h / 7d")
+			return
+		}
+	}
+	if req.AutoResetCreditsBeforeExpiryMin != nil {
+		if *req.AutoResetCreditsBeforeExpiryMin < 10 || *req.AutoResetCreditsBeforeExpiryMin > 10080 {
+			writeError(c, http.StatusBadRequest, "auto_reset_credits_before_expiry_min 需在 10 到 10080 分钟之间")
+			return
+		}
+	}
+
+	responseCacheUpdate := database.ResponseCacheSettingsUpdate{
+		LocalMaxBytes:       req.ResponseCacheLocalMaxBytes,
+		LocalMaxEntryBytes:  req.ResponseCacheLocalMaxEntryBytes,
+		ReconstructMaxBytes: req.ResponseCacheReconstructMaxBytes,
+	}
+	responseCacheUpdateRequested := responseCacheUpdate.LocalMaxBytes != nil ||
+		responseCacheUpdate.LocalMaxEntryBytes != nil ||
+		responseCacheUpdate.ReconstructMaxBytes != nil
+	if err := validateResponseCacheSettingsUpdateRanges(responseCacheUpdate); err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	cacheSettingsStore := h.cacheSettingsStore()
+	if cacheSettingsStore == nil {
+		writeError(c, http.StatusInternalServerError, "响应缓存设置存储不可用")
+		return
+	}
+	responseCacheSettings, err := cacheSettingsStore.GetResponseCacheSettings(c.Request.Context())
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, "读取响应缓存设置失败："+err.Error())
+		return
+	}
+	if responseCacheUpdate.LocalMaxBytes != nil {
+		responseCacheSettings.LocalMaxBytes = *responseCacheUpdate.LocalMaxBytes
+	}
+	if responseCacheUpdate.LocalMaxEntryBytes != nil {
+		responseCacheSettings.LocalMaxEntryBytes = *responseCacheUpdate.LocalMaxEntryBytes
+	}
+	if responseCacheUpdate.ReconstructMaxBytes != nil {
+		responseCacheSettings.ReconstructMaxBytes = *responseCacheUpdate.ReconstructMaxBytes
+	}
+	if err := database.ValidateResponseCacheSettings(responseCacheSettings); err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	currentAdminSecret := ""
+	siteName := database.DefaultSiteName
+	siteLogo := ""
+	bgCfg := defaultBackgroundConfig()
+	showFullUsageNumbers := false
+	publicKeyUsagePageEnabled := true
+	publicImageStudioPageEnabled := true
+	publicAccountPortalPageEnabled := false
+	modelPricingOverrides := "{}"
+	modelPricingSyncURL := ""
+	persistedAutoResetCreditsEnabled := false
+	persistedAutoResetCreditsBeforeExpiryMin := 60
+	persistedUTLSShutdownTimeoutMinutes := database.NormalizeUTLSShutdownTimeoutMinutes(0)
+	existingSettings, settingsErr := h.db.GetSystemSettings(c.Request.Context())
+	if settingsErr != nil {
+		writeError(c, http.StatusInternalServerError, "读取现有设置失败："+settingsErr.Error())
+		return
+	}
+	if existingSettings != nil {
+		currentAdminSecret = existingSettings.AdminSecret
+		siteName = database.NormalizeSiteName(existingSettings.SiteName)
+		siteLogo = strings.TrimSpace(existingSettings.SiteLogo)
+		bgCfg = decodeBackgroundConfig(existingSettings.BackgroundConfig)
+		showFullUsageNumbers = existingSettings.ShowFullUsageNumbers
+		publicKeyUsagePageEnabled = existingSettings.PublicKeyUsagePageEnabled
+		publicImageStudioPageEnabled = existingSettings.PublicImageStudioPageEnabled
+		publicAccountPortalPageEnabled = existingSettings.PublicAccountPortalPageEnabled
+		modelPricingOverrides = existingSettings.ModelPricingOverrides
+		modelPricingSyncURL = existingSettings.ModelPricingSyncURL
+		persistedAutoResetCreditsEnabled = existingSettings.AutoResetCreditsEnabled
+		persistedAutoResetCreditsBeforeExpiryMin = existingSettings.AutoResetCreditsBeforeExpiryMin
+		persistedUTLSShutdownTimeoutMinutes = database.NormalizeUTLSShutdownTimeoutMinutes(existingSettings.UTLSShutdownTimeoutMinutes)
+	}
+	if req.AdminSecret != nil {
+		if h.adminSecretEnv == "" {
+			currentAdminSecret = *req.AdminSecret
+			log.Printf("设置已更新: admin_secret (长度=%d)", len(currentAdminSecret))
+		} else {
+			log.Printf("检测到环境变量 ADMIN_SECRET，忽略前端提交的 admin_secret")
+		}
+	}
+	if req.SiteName != nil {
+		siteName = database.NormalizeSiteName(*req.SiteName)
+		log.Printf("设置已更新: site_name = %s", siteName)
+	}
+	if req.SiteLogo != nil {
+		normalized, err := normalizeSiteLogo(*req.SiteLogo)
+		if err != nil {
+			writeError(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		siteLogo = normalized
+		log.Printf("设置已更新: site_logo (长度=%d)", len(siteLogo))
+	}
+	if req.BackgroundImage != nil {
+		normalized, err := normalizeBackgroundImage(*req.BackgroundImage)
+		if err != nil {
+			writeError(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		bgCfg.Image = normalized
+		log.Printf("设置已更新: background_image (长度=%d)", len(bgCfg.Image))
+	}
+	if req.BackgroundOpacity != nil {
+		bgCfg.Opacity = normalizeBackgroundOpacity(*req.BackgroundOpacity)
+		log.Printf("设置已更新: background_opacity = %d", bgCfg.Opacity)
+	}
+	if req.BackgroundBlur != nil {
+		bgCfg.Blur = normalizeBackgroundBlur(*req.BackgroundBlur)
+		log.Printf("设置已更新: background_blur = %d", bgCfg.Blur)
+	}
+	if req.BackgroundGlassOpacity != nil {
+		bgCfg.GlassOpacity = normalizeBackgroundGlassOpacity(*req.BackgroundGlassOpacity)
+		log.Printf("设置已更新: background_glass_opacity = %d", bgCfg.GlassOpacity)
+	}
+	if req.BackgroundGlassBlur != nil {
+		bgCfg.GlassBlur = normalizeBackgroundGlassBlur(*req.BackgroundGlassBlur)
+		log.Printf("设置已更新: background_glass_blur = %d", bgCfg.GlassBlur)
+	}
+	hasAdminSecret := strings.TrimSpace(currentAdminSecret) != "" || strings.TrimSpace(h.adminSecretEnv) != ""
+	runtimeCfg := proxy.CurrentRuntimeSettings()
+	previousAutoResetCreditsEnabled := runtimeCfg.AutoResetCreditsEnabled
+	previousAutoResetCreditsBeforeExpiryMin := runtimeCfg.AutoResetCreditsBeforeExpiryMin
+	// 数据库是多实例下的权威来源；用持久值作为本次 partial update 的基线，
+	// 避免旧实例保存无关字段时把自动消费配置回滚成自己的陈旧快照。
+	runtimeCfg.AutoResetCreditsEnabled = persistedAutoResetCreditsEnabled
+	runtimeCfg.AutoResetCreditsBeforeExpiryMin = persistedAutoResetCreditsBeforeExpiryMin
+	runtimeCfg.UTLSShutdownTimeoutMin = persistedUTLSShutdownTimeoutMinutes
+	utlsShutdownTimeoutMinutes := persistedUTLSShutdownTimeoutMinutes
+	autoResetCreditsChanged := (req.AutoResetCreditsEnabled != nil && *req.AutoResetCreditsEnabled != persistedAutoResetCreditsEnabled) ||
+		(req.AutoResetCreditsBeforeExpiryMin != nil && *req.AutoResetCreditsBeforeExpiryMin != persistedAutoResetCreditsBeforeExpiryMin)
+	usageLogMode := h.db.GetUsageLogMode()
+	usageLogBatchSize := h.db.GetUsageLogBatchSize()
+	usageLogFlushIntervalSeconds := h.db.GetUsageLogFlushIntervalSeconds()
+
+	if req.MaxConcurrency != nil {
+		v := *req.MaxConcurrency
+		if v < 1 {
+			v = 1
+		}
+		// 不再设上限：由运营按机器与上游承载自行决定
+		h.store.SetMaxConcurrency(v)
+		log.Printf("设置已更新: max_concurrency = %d", v)
+	}
+
+	if req.GlobalRPM != nil {
+		v := *req.GlobalRPM
+		if v < 0 {
+			v = 0
+		}
+		h.rateLimiter.UpdateRPM(v)
+		log.Printf("设置已更新: global_rpm = %d", v)
+	}
+
+	if req.TestModel != nil && *req.TestModel != "" {
+		h.store.SetTestModel(*req.TestModel)
+		log.Printf("设置已更新: test_model = %s", *req.TestModel)
+	}
+
+	if req.TestContent != nil {
+		testContent, err := validateConnectionTestContent(*req.TestContent)
+		if err != nil {
+			writeError(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		h.store.SetTestContent(testContent)
+		log.Printf("设置已更新: test_content (长度=%d)", len([]rune(testContent)))
+	}
+
+	if req.TestConcurrency != nil {
+		v := *req.TestConcurrency
+		if v < 1 {
+			v = 1
+		}
+		if v > 200 {
+			v = 200
+		}
+		h.store.SetTestConcurrency(v)
+		log.Printf("设置已更新: test_concurrency = %d", v)
+	}
+
+	if req.BackgroundRefreshIntervalMinutes != nil {
+		v := *req.BackgroundRefreshIntervalMinutes
+		if v < 1 {
+			v = 1
+		}
+		if v > 1440 {
+			v = 1440
+		}
+		h.store.SetBackgroundRefreshInterval(time.Duration(v) * time.Minute)
+		log.Printf("设置已更新: background_refresh_interval_minutes = %d", v)
+	}
+
+	if req.UsageProbeMaxAgeMinutes != nil {
+		v := *req.UsageProbeMaxAgeMinutes
+		if v < 1 {
+			v = 1
+		}
+		if v > 10080 {
+			v = 10080
+		}
+		h.store.SetUsageProbeMaxAge(time.Duration(v) * time.Minute)
+		log.Printf("设置已更新: usage_probe_max_age_minutes = %d", v)
+	}
+
+	if req.UsageProbeConcurrency != nil {
+		v := *req.UsageProbeConcurrency
+		if v < 1 {
+			v = 1
+		}
+		if v > 128 {
+			v = 128
+		}
+		h.store.SetUsageProbeConcurrency(v)
+		log.Printf("设置已更新: usage_probe_concurrency = %d", v)
+	}
+
+	if req.UsageProbeResponsesFallbackEnabled != nil {
+		h.store.SetUsageProbeResponsesFallbackEnabled(*req.UsageProbeResponsesFallbackEnabled)
+		log.Printf("设置已更新: usage_probe_responses_fallback_enabled = %t", *req.UsageProbeResponsesFallbackEnabled)
+	}
+
+	if req.RecoveryProbeIntervalMinutes != nil {
+		v := *req.RecoveryProbeIntervalMinutes
+		if v < 1 {
+			v = 1
+		}
+		if v > 10080 {
+			v = 10080
+		}
+		h.store.SetRecoveryProbeInterval(time.Duration(v) * time.Minute)
+		log.Printf("设置已更新: recovery_probe_interval_minutes = %d", v)
+	}
+
+	if req.LazyMode != nil {
+		h.store.SetLazyMode(*req.LazyMode)
+		log.Printf("设置已更新: lazy_mode = %t", *req.LazyMode)
+	}
+
+	if req.ProxyURL != nil {
+		h.store.SetProxyURL(*req.ProxyURL)
+		log.Printf("设置已更新: proxy_url = %s", *req.ProxyURL)
+	}
+
+	if req.PgMaxConns != nil {
+		v := *req.PgMaxConns
+		if v < 5 {
+			v = 5
+		}
+		if v > 500 {
+			v = 500
+		}
+		h.db.SetMaxOpenConns(v)
+		h.pgMaxConns = v
+		log.Printf("设置已更新: pg_max_conns = %d", v)
+	}
+
+	if req.RedisPoolSize != nil {
+		v := *req.RedisPoolSize
+		if v < 5 {
+			v = 5
+		}
+		if v > 500 {
+			v = 500
+		}
+		h.cache.SetPoolSize(v)
+		h.redisPoolSize = v
+		log.Printf("设置已更新: redis_pool_size = %d", v)
+	}
+
+	if req.AutoCleanUnauthorized != nil {
+		h.store.SetAutoCleanUnauthorized(*req.AutoCleanUnauthorized)
+		log.Printf("设置已更新: auto_clean_unauthorized = %t", *req.AutoCleanUnauthorized)
+	}
+
+	if req.AutoCleanRateLimited != nil {
+		h.store.SetAutoCleanRateLimited(*req.AutoCleanRateLimited)
+		log.Printf("设置已更新: auto_clean_rate_limited = %t", *req.AutoCleanRateLimited)
+	}
+
+	if req.AutoCleanFullUsage != nil {
+		h.store.SetAutoCleanFullUsage(*req.AutoCleanFullUsage)
+		log.Printf("设置已更新: auto_clean_full_usage = %t", *req.AutoCleanFullUsage)
+	}
+
+	if req.AutoCleanError != nil {
+		h.store.SetAutoCleanError(*req.AutoCleanError)
+		log.Printf("设置已更新: auto_clean_error = %t", *req.AutoCleanError)
+	}
+
+	var expiredCleaned int
+	if req.AutoCleanExpired != nil {
+		h.store.SetAutoCleanExpired(*req.AutoCleanExpired)
+		log.Printf("设置已更新: auto_clean_expired = %t", *req.AutoCleanExpired)
+		// 开启时立即同步执行一次清理
+		if *req.AutoCleanExpired {
+			expiredCleaned = h.store.CleanExpiredNow()
+		}
+	}
+
+	if req.ProxyPoolEnabled != nil {
+		if *req.ProxyPoolEnabled {
+			if err := h.store.ReloadProxyPool(); err != nil {
+				writeError(c, http.StatusInternalServerError, "代理池刷新失败: "+err.Error())
+				return
+			}
+		}
+		h.store.SetProxyPoolEnabled(*req.ProxyPoolEnabled)
+		log.Printf("设置已更新: proxy_pool_enabled = %t", *req.ProxyPoolEnabled)
+	}
+
+	if req.FastSchedulerEnabled != nil {
+		h.store.SetFastSchedulerEnabled(*req.FastSchedulerEnabled)
+		log.Printf("设置已更新: fast_scheduler_enabled = %t", *req.FastSchedulerEnabled)
+	}
+
+	if req.CodexForceWebsocket != nil {
+		h.store.SetCodexForceWebsocket(*req.CodexForceWebsocket)
+		runtimeCfg.CodexForceWebsocket = *req.CodexForceWebsocket
+		log.Printf("设置已更新: codex_force_websocket = %t", *req.CodexForceWebsocket)
+	}
+
+	if req.CodexWSWeakNetworkMode != nil {
+		runtimeCfg.CodexWSWeakNetworkMode = *req.CodexWSWeakNetworkMode
+		log.Printf("设置已更新: codex_ws_weak_network_mode = %t", *req.CodexWSWeakNetworkMode)
+	}
+
+	if req.CodexWSKeepaliveEnabled != nil {
+		h.store.SetCodexWSKeepaliveEnabled(*req.CodexWSKeepaliveEnabled)
+		log.Printf("设置已更新: codex_ws_keepalive_enabled = %t", *req.CodexWSKeepaliveEnabled)
+	}
+
+	if req.CodexWSKeepaliveIntervalSec != nil {
+		h.store.SetCodexWSKeepaliveIntervalSec(*req.CodexWSKeepaliveIntervalSec)
+		log.Printf("设置已更新: codex_ws_keepalive_interval_sec = %d", *req.CodexWSKeepaliveIntervalSec)
+	}
+
+	if req.CodexWSHideUpstreamErrors != nil {
+		h.store.SetCodexWSHideUpstreamErrors(*req.CodexWSHideUpstreamErrors)
+		runtimeCfg.CodexWSHideErrors = *req.CodexWSHideUpstreamErrors
+		log.Printf("设置已更新: codex_ws_hide_upstream_errors = %t", *req.CodexWSHideUpstreamErrors)
+	}
+
+	if req.CodexWSSilentRetryEnabled != nil {
+		h.store.SetCodexWSSilentRetryEnabled(*req.CodexWSSilentRetryEnabled)
+		runtimeCfg.CodexWSSilentRetry = *req.CodexWSSilentRetryEnabled
+		log.Printf("设置已更新: codex_ws_silent_retry_enabled = %t", *req.CodexWSSilentRetryEnabled)
+	}
+
+	if req.CodexWSSizeRouterEnabled != nil {
+		h.store.SetCodexWSSizeRouterEnabled(*req.CodexWSSizeRouterEnabled)
+		runtimeCfg.CodexWSSizeRouter = *req.CodexWSSizeRouterEnabled
+		log.Printf("设置已更新: codex_ws_size_router_enabled = %t", *req.CodexWSSizeRouterEnabled)
+	}
+
+	if req.CodexWSSilentMaxRetries != nil {
+		v := *req.CodexWSSilentMaxRetries
+		if v < 0 {
+			v = 0
+		}
+		if v > 10 {
+			v = 10
+		}
+		h.store.SetCodexWSSilentMaxRetries(v)
+		runtimeCfg.CodexWSSilentRetries = v
+		log.Printf("设置已更新: codex_ws_silent_max_retries = %d", v)
+	}
+
+	if req.CodexWSBusyAcquireMaxWaitSec != nil {
+		v := database.NormalizeCodexWSBusyAcquireMaxWaitSec(*req.CodexWSBusyAcquireMaxWaitSec)
+		h.store.SetCodexWSBusyAcquireMaxWaitSec(v)
+		runtimeCfg.CodexWSBusyMaxWaitSec = v
+		log.Printf("设置已更新: codex_ws_busy_acquire_max_wait_sec = %d", v)
+	}
+
+	if req.CodexWSBusyOverflowEnabled != nil {
+		h.store.SetCodexWSBusyOverflowEnabled(*req.CodexWSBusyOverflowEnabled)
+		runtimeCfg.CodexWSBusyOverflow = *req.CodexWSBusyOverflowEnabled
+		log.Printf("设置已更新: codex_ws_busy_overflow_enabled = %t", *req.CodexWSBusyOverflowEnabled)
+	}
+
+	if req.CodexWSBusyPatienceSec != nil {
+		v := database.NormalizeCodexWSBusyPatienceSec(*req.CodexWSBusyPatienceSec)
+		h.store.SetCodexWSBusyPatienceSec(v)
+		runtimeCfg.CodexWSBusyPatienceSec = v
+		log.Printf("设置已更新: codex_ws_busy_patience_sec = %d", v)
+	}
+
+	if req.OverflowAutoCompactEnabled != nil {
+		h.store.SetOverflowAutoCompactEnabled(*req.OverflowAutoCompactEnabled)
+		runtimeCfg.OverflowAutoCompact = *req.OverflowAutoCompactEnabled
+		log.Printf("设置已更新: overflow_auto_compact_enabled = %t", *req.OverflowAutoCompactEnabled)
+	}
+
+	if req.CodexPreflightSSEPassthroughEnabled != nil {
+		h.store.SetCodexPreflightSSEPassthroughEnabled(*req.CodexPreflightSSEPassthroughEnabled)
+		runtimeCfg.CodexPreflightSSEPassthrough = *req.CodexPreflightSSEPassthroughEnabled
+		log.Printf("设置已更新: codex_preflight_sse_passthrough_enabled = %t", *req.CodexPreflightSSEPassthroughEnabled)
+	}
+
+	if req.FirstTokenExcludesWsAcquire != nil {
+		h.store.SetFirstTokenExcludesWsAcquire(*req.FirstTokenExcludesWsAcquire)
+		runtimeCfg.FirstTokenExcludesWsAcquire = *req.FirstTokenExcludesWsAcquire
+		log.Printf("设置已更新: first_token_excludes_ws_acquire = %t", *req.FirstTokenExcludesWsAcquire)
+	}
+
+	if req.CodexContinueThinkingEnabled != nil {
+		h.store.SetCodexContinueThinkingEnabled(*req.CodexContinueThinkingEnabled)
+		runtimeCfg.CodexContinueThinking = *req.CodexContinueThinkingEnabled
+		log.Printf("设置已更新: codex_continue_thinking_enabled = %t", *req.CodexContinueThinkingEnabled)
+	}
+
+	if req.CodexContinueMaxRounds != nil {
+		v := database.NormalizeCodexContinueMaxRounds(*req.CodexContinueMaxRounds)
+		h.store.SetCodexContinueMaxRounds(v)
+		runtimeCfg.CodexContinueMaxRounds = v
+		log.Printf("设置已更新: codex_continue_max_rounds = %d", v)
+	}
+
+	if req.UTLSShutdownTimeoutMinutes != nil {
+		v := database.NormalizeUTLSShutdownTimeoutMinutes(*req.UTLSShutdownTimeoutMinutes)
+		runtimeCfg.UTLSShutdownTimeoutMin = v
+		utlsShutdownTimeoutMinutes = v
+		log.Printf("设置已更新: utls_shutdown_timeout_minutes = %d", v)
+	}
+
+	if req.CodexCLIVersionSyncEnabled != nil {
+		h.store.SetCodexCLIVersionSyncEnabled(*req.CodexCLIVersionSyncEnabled)
+		runtimeCfg.CodexCLIVersionSyncEnabled = *req.CodexCLIVersionSyncEnabled
+		log.Printf("设置已更新: codex_cli_version_sync_enabled = %t", *req.CodexCLIVersionSyncEnabled)
+	}
+
+	if req.CodexCLIVersionSyncIntervalHours != nil {
+		v := database.NormalizeCodexCLIVersionSyncIntervalHours(*req.CodexCLIVersionSyncIntervalHours)
+		h.store.SetCodexCLIVersionSyncIntervalHours(v)
+		runtimeCfg.CodexCLIVersionSyncIntervalHours = v
+		log.Printf("设置已更新: codex_cli_version_sync_interval_hours = %d", v)
+	}
+
+	if req.SchedulerMode != nil {
+		h.store.SetSchedulerMode(*req.SchedulerMode)
+		log.Printf("设置已更新: scheduler_mode = %s", *req.SchedulerMode)
+	}
+
+	if req.AffinityMode != nil {
+		h.store.SetAffinityMode(*req.AffinityMode)
+		log.Printf("设置已更新: affinity_mode = %s", *req.AffinityMode)
+	}
+
+	if req.GrokAffinityMode != nil {
+		h.store.SetGrokAffinityMode(*req.GrokAffinityMode)
+		log.Printf("设置已更新: grok_affinity_mode = %s", *req.GrokAffinityMode)
+	}
+
+	// 定期探测:开关与间隔任一变更都重设运行时配置(SetGrokProbeConfig 会钳间隔下限)。
+	if req.GrokProbeEnabled != nil || req.GrokProbeIntervalMinutes != nil {
+		enabled := h.store.GrokProbeEnabled()
+		if req.GrokProbeEnabled != nil {
+			enabled = *req.GrokProbeEnabled
+		}
+		interval := h.store.GrokProbeIntervalMinutes()
+		if req.GrokProbeIntervalMinutes != nil {
+			interval = *req.GrokProbeIntervalMinutes
+		}
+		h.store.SetGrokProbeConfig(enabled, interval)
+		log.Printf("设置已更新: grok_probe_enabled=%v grok_probe_interval_minutes=%d", enabled, h.store.GrokProbeIntervalMinutes())
+	}
+
+	if req.GrokMaxRateLimitRetries != nil {
+		h.store.SetGrokMaxRateLimitRetries(*req.GrokMaxRateLimitRetries)
+		log.Printf("设置已更新: grok_max_rate_limit_retries = %d", h.store.GrokMaxRateLimitRetries())
+	}
+
+	// client_id 会拼进授权 URL 与 token 表单，含空白/控制字符或超长的直接拒绝，
+	// 而不是静默归一化成空——那样用户会以为存上了，实际仍在用默认值。
+	if req.GrokOAuthClientID != nil {
+		raw := strings.TrimSpace(*req.GrokOAuthClientID)
+		normalized := auth.NormalizeGrokOAuthClientID(raw)
+		if raw != "" && normalized == "" {
+			writeError(c, http.StatusBadRequest, fmt.Sprintf("grok_oauth_client_id 无效：不能含空白或控制字符，且长度不超过 %d", auth.GrokOAuthClientIDMaxLen))
+			return
+		}
+		auth.SetConfiguredGrokOAuthClientID(normalized)
+		if normalized == "" {
+			log.Printf("设置已更新: grok_oauth_client_id 已清空(回落到环境变量/内置默认)")
+		} else {
+			log.Printf("设置已更新: grok_oauth_client_id = %s", normalized)
+		}
+	}
+
+	if req.MaxRetries != nil {
+		v := *req.MaxRetries
+		if v < 0 {
+			v = 0
+		}
+		if v > 10 {
+			v = 10
+		}
+		h.store.SetMaxRetries(v)
+		log.Printf("设置已更新: max_retries = %d", v)
+	}
+
+	if req.MaxRateLimitRetries != nil {
+		v := *req.MaxRateLimitRetries
+		if v < 0 {
+			v = 0
+		}
+		if v > 10 {
+			v = 10
+		}
+		h.store.SetMaxRateLimitRetries(v)
+		log.Printf("设置已更新: max_rate_limit_retries = %d", v)
+	}
+
+	if req.RetryIntervalMS != nil {
+		v := *req.RetryIntervalMS
+		if v < 0 {
+			v = 0
+		}
+		if v > 30000 {
+			v = 30000
+		}
+		h.store.SetRetryIntervalMS(v)
+		log.Printf("设置已更新: retry_interval_ms = %d", v)
+	}
+
+	if req.TransportRetryPolicy != nil {
+		v := database.NormalizeTransportRetryPolicy(*req.TransportRetryPolicy)
+		h.store.SetTransportRetryPolicy(v)
+		log.Printf("设置已更新: transport_retry_policy = %s", v)
+	}
+
+	if req.AllowRemoteMigration != nil {
+		if *req.AllowRemoteMigration && !hasAdminSecret {
+			writeError(c, http.StatusBadRequest, "请先设置管理密钥，再启用远程迁移")
+			return
+		}
+		h.store.SetAllowRemoteMigration(*req.AllowRemoteMigration)
+		log.Printf("设置已更新: allow_remote_migration = %t", *req.AllowRemoteMigration)
+	} else if !hasAdminSecret {
+		h.store.SetAllowRemoteMigration(false)
+	}
+
+	if req.ModelMapping != nil {
+		h.store.SetModelMapping(*req.ModelMapping)
+		log.Printf("设置已更新: model_mapping")
+	}
+	if req.CodexModelMapping != nil {
+		h.store.SetCodexModelMapping(*req.CodexModelMapping)
+		log.Printf("设置已更新: codex_model_mapping")
+	}
+	if req.PayloadRules != nil {
+		normalized, err := proxy.NormalizePayloadRulesJSON(*req.PayloadRules)
+		if err != nil {
+			writeError(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := proxy.SetPayloadRulesJSON(normalized); err != nil {
+			writeError(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		h.store.SetPayloadRules(normalized)
+		log.Printf("设置已更新: payload_rules")
+	}
+	if req.ReasoningEffortModels != nil {
+		normalized, err := proxy.NormalizeReasoningEffortModelsJSON(*req.ReasoningEffortModels, proxy.SupportedModelIDs(c.Request.Context(), h.db))
+		if err != nil {
+			writeError(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		h.store.SetReasoningEffortModels(normalized)
+		log.Printf("设置已更新: reasoning_effort_models")
+	}
+
+	if req.ClientCompatMode != nil {
+		runtimeCfg.ClientCompatMode = proxy.NormalizeClientCompatMode(*req.ClientCompatMode)
+		log.Printf("设置已更新: client_compat_mode = %s", runtimeCfg.ClientCompatMode)
+	}
+	if req.CodexMinCLIVersion != nil {
+		runtimeCfg.CodexMinCLIVersion = strings.TrimSpace(*req.CodexMinCLIVersion)
+		log.Printf("设置已更新: codex_min_cli_version = %s", runtimeCfg.CodexMinCLIVersion)
+	}
+	if req.CodexUserAgentConfig != nil {
+		normalized, err := proxy.NormalizeCodexUserAgentConfigJSON(*req.CodexUserAgentConfig)
+		if err != nil {
+			writeError(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		runtimeCfg.CodexUserAgentConfig = normalized
+		log.Printf("设置已更新: codex_user_agent_config")
+	}
+	if req.StreamFlushPolicy != nil {
+		runtimeCfg.StreamFlushPolicy = proxy.NormalizeStreamFlushPolicy(*req.StreamFlushPolicy)
+		log.Printf("设置已更新: stream_flush_policy = %s", runtimeCfg.StreamFlushPolicy)
+	}
+	if req.StreamFlushIntervalMS != nil {
+		runtimeCfg.StreamFlushIntervalMS = *req.StreamFlushIntervalMS
+		log.Printf("设置已更新: stream_flush_interval_ms = %d", runtimeCfg.StreamFlushIntervalMS)
+	}
+	if req.FirstTokenMode != nil {
+		runtimeCfg.FirstTokenMode = proxy.NormalizeFirstTokenMode(*req.FirstTokenMode)
+		log.Printf("设置已更新: first_token_mode = %s", runtimeCfg.FirstTokenMode)
+	}
+	if req.FirstTokenTimeoutSeconds != nil {
+		runtimeCfg.FirstTokenTimeoutSec = *req.FirstTokenTimeoutSeconds
+		log.Printf("设置已更新: first_token_timeout_seconds = %d", runtimeCfg.FirstTokenTimeoutSec)
+	}
+	if req.BillingTierPolicy != nil {
+		runtimeCfg.BillingTierPolicy = proxy.NormalizeBillingTierPolicy(*req.BillingTierPolicy)
+		log.Printf("设置已更新: billing_tier_policy = %s", runtimeCfg.BillingTierPolicy)
+	}
+	if req.ShowFullUsageNumbers != nil {
+		showFullUsageNumbers = *req.ShowFullUsageNumbers
+		log.Printf("设置已更新: show_full_usage_numbers = %t", showFullUsageNumbers)
+	}
+	if req.PublicKeyUsagePageEnabled != nil {
+		publicKeyUsagePageEnabled = *req.PublicKeyUsagePageEnabled
+		log.Printf("设置已更新: public_key_usage_page_enabled = %t", publicKeyUsagePageEnabled)
+	}
+	if req.PublicImageStudioPageEnabled != nil {
+		publicImageStudioPageEnabled = *req.PublicImageStudioPageEnabled
+		log.Printf("设置已更新: public_image_studio_page_enabled = %t", publicImageStudioPageEnabled)
+	}
+	if req.PublicAccountPortalPageEnabled != nil {
+		publicAccountPortalPageEnabled = *req.PublicAccountPortalPageEnabled
+		log.Printf("设置已更新: public_account_portal_page_enabled = %t", publicAccountPortalPageEnabled)
+	}
+	if req.AutoPause5hThreshold != nil || req.AutoPause7dThreshold != nil {
+		t5h := h.store.GetGlobalAutoPause5hThreshold()
+		t7d := h.store.GetGlobalAutoPause7dThreshold()
+		if req.AutoPause5hThreshold != nil {
+			t5h = *req.AutoPause5hThreshold
+		}
+		if req.AutoPause7dThreshold != nil {
+			t7d = *req.AutoPause7dThreshold
+		}
+		h.store.SetGlobalAutoPauseThresholds(t5h, t7d)
+		log.Printf("设置已更新: auto_pause thresholds 5h=%.4f 7d=%.4f", t5h, t7d)
+	}
+	if req.AutoPause5hGuardBandPercent != nil {
+		h.store.SetAutoPause5hGuardBandPercent(*req.AutoPause5hGuardBandPercent)
+		log.Printf("设置已更新: auto_pause_5h_guard_band_percent = %.2f", *req.AutoPause5hGuardBandPercent)
+	}
+	if req.AutoPause5hGuardConcurrency != nil {
+		h.store.SetAutoPause5hGuardConcurrency(*req.AutoPause5hGuardConcurrency)
+		log.Printf("设置已更新: auto_pause_5h_guard_concurrency = %d", *req.AutoPause5hGuardConcurrency)
+	}
+	if req.SmartPacingEnabled != nil {
+		h.store.SetSmartPacingEnabled(*req.SmartPacingEnabled)
+		log.Printf("设置已更新: smart_pacing_enabled = %t", *req.SmartPacingEnabled)
+	}
+	if req.SmartPacingMinConcurrency != nil {
+		h.store.SetSmartPacingMinConcurrency(*req.SmartPacingMinConcurrency)
+		log.Printf("设置已更新: smart_pacing_min_concurrency = %d", *req.SmartPacingMinConcurrency)
+	}
+	if req.SmartPacingWindows != nil {
+		h.store.SetSmartPacingWindows(*req.SmartPacingWindows)
+		log.Printf("设置已更新: smart_pacing_windows = %s", h.store.GetSmartPacingWindows())
+	}
+	if req.IgnoreUsageLimitStatus != nil {
+		h.store.SetIgnoreUsageLimitStatus(*req.IgnoreUsageLimitStatus)
+		log.Printf("设置已更新: ignore_usage_limit_status = %t", *req.IgnoreUsageLimitStatus)
+	}
+	if req.AutoResetCreditsEnabled != nil {
+		runtimeCfg.AutoResetCreditsEnabled = *req.AutoResetCreditsEnabled
+		log.Printf("设置已更新: auto_reset_credits_enabled = %t", *req.AutoResetCreditsEnabled)
+	}
+	if req.AutoResetCreditsBeforeExpiryMin != nil {
+		runtimeCfg.AutoResetCreditsBeforeExpiryMin = *req.AutoResetCreditsBeforeExpiryMin
+		log.Printf("设置已更新: auto_reset_credits_before_expiry_min = %d", *req.AutoResetCreditsBeforeExpiryMin)
+	}
+	// 自动消费属于不可逆操作。先归一化待保存值，但在数据库确认保存成功前，
+	// 运行态继续使用旧的自动消费配置，避免持久化失败后后台任务仍然开始消费。
+	runtimeCfg = proxy.NormalizeRuntimeSettings(runtimeCfg)
+	effectiveRuntimeCfg := runtimeCfg
+	if autoResetCreditsChanged {
+		effectiveRuntimeCfg.AutoResetCreditsEnabled = previousAutoResetCreditsEnabled
+		effectiveRuntimeCfg.AutoResetCreditsBeforeExpiryMin = previousAutoResetCreditsBeforeExpiryMin
+	}
+	effectiveRuntimeCfg = proxy.UpdateRuntimeSettings(func(current proxy.RuntimeSettings) proxy.RuntimeSettings {
+		// CodexSyncedCLIVersion 由后台同步任务独立维护；管理员保存其他设置时
+		// 必须保留临界区内读到的最新值，避免反向回滚同步结果。
+		effectiveRuntimeCfg.CodexSyncedCLIVersion = current.CodexSyncedCLIVersion
+		return effectiveRuntimeCfg
+	})
+
+	usageLogChanged := false
+	if req.UsageLogMode != nil {
+		usageLogMode = database.NormalizeUsageLogMode(*req.UsageLogMode)
+		usageLogChanged = true
+		log.Printf("设置已更新: usage_log_mode = %s", usageLogMode)
+	}
+	if req.UsageLogBatchSize != nil {
+		usageLogBatchSize = database.NormalizeUsageLogBatchSize(*req.UsageLogBatchSize)
+		usageLogChanged = true
+		log.Printf("设置已更新: usage_log_batch_size = %d", usageLogBatchSize)
+	}
+	if req.UsageLogFlushIntervalSeconds != nil {
+		usageLogFlushIntervalSeconds = database.NormalizeUsageLogFlushIntervalSeconds(*req.UsageLogFlushIntervalSeconds)
+		usageLogChanged = true
+		log.Printf("设置已更新: usage_log_flush_interval_seconds = %d", usageLogFlushIntervalSeconds)
+	}
+	if usageLogChanged {
+		h.db.SetUsageLogConfig(usageLogMode, usageLogBatchSize, usageLogFlushIntervalSeconds)
+		usageLogMode = h.db.GetUsageLogMode()
+		usageLogBatchSize = h.db.GetUsageLogBatchSize()
+		usageLogFlushIntervalSeconds = h.db.GetUsageLogFlushIntervalSeconds()
+	}
+
+	promptFilterCfg := h.store.GetPromptFilterConfig()
+	promptFilterAdvancedRaw := h.store.GetPromptFilterAdvancedConfig()
+	// The database is authoritative for the persisted JSON in multi-instance
+	// deployments. Invalid persisted JSON must not replace the Store's last
+	// valid raw/effective pair.
+	if existingSettings != nil {
+		if document, err := promptfilter.ParseAdvancedConfigDocument(existingSettings.PromptFilterAdvancedConfig); err == nil {
+			promptFilterAdvancedRaw = document.Raw
+			promptFilterCfg.Advanced = document.Effective
+		}
+	}
+	promptFilterChanged := false
+	if req.PromptFilterEnabled != nil {
+		promptFilterCfg.Enabled = *req.PromptFilterEnabled
+		promptFilterChanged = true
+	}
+	if req.PromptFilterMode != nil {
+		promptFilterCfg.Mode = *req.PromptFilterMode
+		promptFilterChanged = true
+	}
+	if req.PromptFilterThreshold != nil {
+		promptFilterCfg.Threshold = *req.PromptFilterThreshold
+		promptFilterChanged = true
+	}
+	if req.PromptFilterStrictThreshold != nil {
+		promptFilterCfg.StrictThreshold = *req.PromptFilterStrictThreshold
+		promptFilterChanged = true
+	}
+	if req.PromptFilterStrictTerminalEnabled != nil {
+		promptFilterCfg.StrictTerminalEnabled = *req.PromptFilterStrictTerminalEnabled
+		promptFilterChanged = true
+	}
+	if req.PromptFilterAdvancedConfig != nil {
+		document, err := promptfilter.MergeAdvancedConfigDocument(promptFilterAdvancedRaw, *req.PromptFilterAdvancedConfig)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "prompt_filter_advanced_config JSON 无效: " + err.Error()})
+			return
+		}
+		promptFilterAdvancedRaw = document.Raw
+		promptFilterCfg.Advanced = document.Effective
+		promptFilterChanged = true
+	}
+	if req.PromptFilterLogMatches != nil {
+		promptFilterCfg.LogMatches = *req.PromptFilterLogMatches
+		promptFilterChanged = true
+	}
+	if req.PromptFilterMaxTextLength != nil {
+		promptFilterCfg.MaxTextLength = *req.PromptFilterMaxTextLength
+		promptFilterChanged = true
+	}
+	if req.PromptFilterSensitiveWords != nil {
+		promptFilterCfg.SensitiveWords = *req.PromptFilterSensitiveWords
+		promptFilterChanged = true
+	}
+	if req.PromptFilterCustomPatterns != nil {
+		promptFilterCfg.CustomPatterns = submittedPromptFilterCustomPatterns
+		promptFilterChanged = true
+	}
+	if req.PromptFilterDisabledPatterns != nil {
+		disabled, err := promptfilter.ParseDisabledPatterns(*req.PromptFilterDisabledPatterns)
+		if err != nil {
+			writeError(c, http.StatusBadRequest, "Prompt 检查禁用规则 JSON 无效: "+err.Error())
+			return
+		}
+		promptFilterCfg.DisabledPatterns = disabled
+		promptFilterChanged = true
+	}
+	if req.PromptFilterReviewEnabled != nil {
+		promptFilterCfg.Review.Enabled = *req.PromptFilterReviewEnabled
+		promptFilterChanged = true
+	}
+	if req.PromptFilterReviewAPIKey != nil {
+		if key := strings.TrimSpace(*req.PromptFilterReviewAPIKey); key != "" {
+			promptFilterCfg.Review.APIKey = key
+			promptFilterChanged = true
+		}
+	}
+	if req.PromptFilterReviewBaseURL != nil {
+		promptFilterCfg.Review.BaseURL = strings.TrimSpace(*req.PromptFilterReviewBaseURL)
+		promptFilterChanged = true
+	}
+	if req.PromptFilterReviewModel != nil {
+		promptFilterCfg.Review.Model = strings.TrimSpace(*req.PromptFilterReviewModel)
+		promptFilterChanged = true
+	}
+	if req.PromptFilterReviewTimeoutSeconds != nil {
+		promptFilterCfg.Review.TimeoutSeconds = *req.PromptFilterReviewTimeoutSeconds
+		promptFilterChanged = true
+	}
+	if req.PromptFilterReviewFailClosed != nil {
+		promptFilterCfg.Review.FailClosed = *req.PromptFilterReviewFailClosed
+		promptFilterChanged = true
+	}
+	if promptFilterChanged {
+		promptFilterCfg.Review.Adapter = promptFilterCfg.Advanced.ReviewAdapter
+		promptFilterCfg = promptfilter.NormalizeConfig(promptFilterCfg)
+		if promptFilterCfg.Review.Enabled && strings.TrimSpace(promptFilterCfg.Review.APIKey) == "" {
+			writeError(c, http.StatusBadRequest, "Prompt 检查二次审查已启用时必须填写审查 API Key")
+			return
+		}
+		if err := promptfilter.ValidateReviewConfig(promptFilterCfg.Review); err != nil {
+			writeError(c, http.StatusBadRequest, "Prompt 检查审查配置无效: "+err.Error())
+			return
+		}
+		if _, err := promptfilter.NewEngine(promptFilterCfg); err != nil {
+			writeError(c, http.StatusBadRequest, "Prompt 检查规则无效: "+err.Error())
+			return
+		}
+	}
+
+	// Resin 粘性代理池配置
+	resinURL := ""
+	resinPlatformName := ""
+	if existingSettings != nil {
+		resinURL = existingSettings.ResinURL
+		resinPlatformName = existingSettings.ResinPlatformName
+	}
+	if req.ResinURL != nil {
+		resinURL = *req.ResinURL
+		log.Printf("设置已更新: resin_url")
+	}
+	if req.ResinPlatformName != nil {
+		resinPlatformName = *req.ResinPlatformName
+		log.Printf("设置已更新: resin_platform_name")
+	}
+	if req.ResinURL != nil || req.ResinPlatformName != nil {
+		proxy.SetResinConfig(&proxy.ResinConfig{
+			BaseURL:      resinURL,
+			PlatformName: resinPlatformName,
+		})
+		if strings.TrimSpace(resinURL) != "" && strings.TrimSpace(resinPlatformName) != "" {
+			auth.ResinRequestDecorator = func(targetURL, accountID string) string {
+				return proxy.BuildReverseProxyURL(targetURL)
+			}
+		} else {
+			auth.ResinRequestDecorator = nil
+		}
+	}
+
+	// 图片存储后端配置
+	imgCfg := imagestore.CurrentConfig()
+	imgChanged := false
+	if req.ImageStorageBackend != nil {
+		imgCfg.Backend = *req.ImageStorageBackend
+		imgChanged = true
+	}
+	if req.ImageS3Endpoint != nil {
+		imgCfg.Endpoint = *req.ImageS3Endpoint
+		imgChanged = true
+	}
+	if req.ImageS3Region != nil {
+		imgCfg.Region = *req.ImageS3Region
+		imgChanged = true
+	}
+	if req.ImageS3Bucket != nil {
+		imgCfg.Bucket = *req.ImageS3Bucket
+		imgChanged = true
+	}
+	if req.ImageS3AccessKey != nil {
+		imgCfg.AccessKey = *req.ImageS3AccessKey
+		imgChanged = true
+	}
+	if req.ImageS3SecretKey != nil {
+		imgCfg.SecretKey = *req.ImageS3SecretKey
+		imgChanged = true
+	}
+	if req.ImageS3Prefix != nil {
+		imgCfg.Prefix = *req.ImageS3Prefix
+		imgChanged = true
+	}
+	if req.ImageS3ForcePathStyle != nil {
+		imgCfg.ForcePathStyle = *req.ImageS3ForcePathStyle
+		imgChanged = true
+	}
+	imgCfg.LocalDir = imageAssetDir()
+	if imgChanged {
+		if err := imagestore.Configure(imgCfg); err != nil {
+			writeError(c, http.StatusBadRequest, "图片存储配置无效: "+err.Error())
+			return
+		}
+		// Configure 内部 Normalize 过，重新读出来用于持久化
+		imgCfg = imagestore.CurrentConfig()
+		log.Printf("设置已更新: image_storage_backend = %s", imgCfg.Backend)
+	}
+	imgConfigJSON, encodeErr := imagestore.EncodeConfigJSON(imgCfg)
+	if encodeErr != nil {
+		log.Printf("图片存储配置序列化失败: %v", encodeErr)
+		imgConfigJSON = "{}"
+	}
+
+	// 持久化保存到数据库
+	err = h.db.UpdateSystemSettings(c.Request.Context(), &database.SystemSettings{
+		SiteName:                            siteName,
+		SiteLogo:                            siteLogo,
+		MaxConcurrency:                      h.store.GetMaxConcurrency(),
+		GlobalRPM:                           h.rateLimiter.GetRPM(),
+		TestModel:                           h.store.GetTestModel(),
+		TestContent:                         h.store.GetTestContent(),
+		TestConcurrency:                     h.store.GetTestConcurrency(),
+		BackgroundRefreshIntervalMinutes:    h.store.GetBackgroundRefreshIntervalMinutes(),
+		UsageProbeMaxAgeMinutes:             h.store.GetUsageProbeMaxAgeMinutes(),
+		UsageProbeConcurrency:               h.store.GetUsageProbeConcurrency(),
+		UsageProbeResponsesFallbackEnabled:  h.store.UsageProbeResponsesFallbackEnabled(),
+		RecoveryProbeIntervalMinutes:        h.store.GetRecoveryProbeIntervalMinutes(),
+		LazyMode:                            h.store.GetLazyMode(),
+		ProxyURL:                            h.store.GetProxyURL(),
+		PgMaxConns:                          h.pgMaxConns,
+		RedisPoolSize:                       h.redisPoolSize,
+		AutoCleanUnauthorized:               h.store.GetAutoCleanUnauthorized(),
+		AutoCleanRateLimited:                h.store.GetAutoCleanRateLimited(),
+		AdminSecret:                         currentAdminSecret,
+		AutoCleanFullUsage:                  h.store.GetAutoCleanFullUsage(),
+		AutoCleanError:                      h.store.GetAutoCleanError(),
+		AutoCleanExpired:                    h.store.GetAutoCleanExpired(),
+		AutoResetCreditsEnabled:             runtimeCfg.AutoResetCreditsEnabled,
+		AutoResetCreditsBeforeExpiryMin:     runtimeCfg.AutoResetCreditsBeforeExpiryMin,
+		ProxyPoolEnabled:                    h.store.GetProxyPoolEnabled(),
+		FastSchedulerEnabled:                h.store.FastSchedulerEnabled(),
+		CodexForceWebsocket:                 h.store.CodexForceWebsocket(),
+		CodexWSWeakNetworkMode:              runtimeCfg.CodexWSWeakNetworkMode,
+		CodexWSKeepaliveEnabled:             h.store.CodexWSKeepaliveEnabled(),
+		CodexWSKeepaliveIntervalSec:         h.store.CodexWSKeepaliveIntervalSec(),
+		CodexWSHideUpstreamErrors:           h.store.CodexWSHideUpstreamErrors(),
+		CodexWSSilentRetryEnabled:           h.store.CodexWSSilentRetryEnabled(),
+		CodexWSSilentMaxRetries:             h.store.CodexWSSilentMaxRetries(),
+		CodexWSSizeRouterEnabled:            h.store.CodexWSSizeRouterEnabled(),
+		CodexWSBusyAcquireMaxWaitSec:        h.store.CodexWSBusyAcquireMaxWaitSec(),
+		CodexWSBusyOverflowEnabled:          h.store.CodexWSBusyOverflowEnabled(),
+		CodexWSBusyPatienceSec:              h.store.CodexWSBusyPatienceSec(),
+		OverflowAutoCompactEnabled:          h.store.OverflowAutoCompactEnabled(),
+		CodexPreflightSSEPassthroughEnabled: h.store.CodexPreflightSSEPassthroughEnabled(),
+		FirstTokenExcludesWsAcquire:         h.store.FirstTokenExcludesWsAcquire(),
+		CodexContinueThinkingEnabled:        h.store.CodexContinueThinkingEnabled(),
+		CodexContinueMaxRounds:              h.store.CodexContinueMaxRounds(),
+		UTLSShutdownTimeoutMinutes:          utlsShutdownTimeoutMinutes,
+		CodexCLIVersionSyncEnabled:          h.store.CodexCLIVersionSyncEnabled(),
+		CodexCLIVersionSyncIntervalHours:    h.store.CodexCLIVersionSyncIntervalHours(),
+		CodexSyncedCLIVersion:               proxy.CurrentRuntimeSettings().CodexSyncedCLIVersion,
+		SchedulerMode:                       h.store.GetSchedulerMode(),
+		AffinityMode:                        h.store.GetAffinityMode(),
+		MaxRetries:                          h.store.GetMaxRetries(),
+		MaxRateLimitRetries:                 h.store.GetMaxRateLimitRetries(),
+		RetryIntervalMS:                     h.store.GetRetryIntervalMS(),
+		TransportRetryPolicy:                h.store.GetTransportRetryPolicy(),
+		AllowRemoteMigration:                h.store.GetAllowRemoteMigration() && hasAdminSecret,
+		ModelMapping:                        h.store.GetModelMapping(),
+		CodexModelMapping:                   h.store.GetCodexModelMapping(),
+		PayloadRules:                        h.store.GetPayloadRules(),
+		ReasoningEffortModels:               h.store.GetReasoningEffortModels(),
+		ResinURL:                            resinURL,
+		ResinPlatformName:                   resinPlatformName,
+		PromptFilterEnabled:                 promptFilterCfg.Enabled,
+		PromptFilterMode:                    promptFilterCfg.Mode,
+		PromptFilterThreshold:               promptFilterCfg.Threshold,
+		PromptFilterStrictThreshold:         promptFilterCfg.StrictThreshold,
+		PromptFilterStrictTerminalEnabled:   promptFilterCfg.StrictTerminalEnabled,
+		PromptFilterAdvancedConfig:          promptFilterAdvancedRaw,
+		PromptFilterLogMatches:              promptFilterCfg.LogMatches,
+		PromptFilterMaxTextLength:           promptFilterCfg.MaxTextLength,
+		PromptFilterSensitiveWords:          promptFilterCfg.SensitiveWords,
+		PromptFilterCustomPatterns:          promptfilter.MarshalCustomPatterns(promptFilterCfg.CustomPatterns),
+		PreservePromptFilterCustomPatterns:  req.PromptFilterCustomPatterns == nil,
+		PromptFilterDisabledPatterns:        promptfilter.MarshalDisabledPatterns(promptFilterCfg.DisabledPatterns),
+		PromptFilterReviewEnabled:           promptFilterCfg.Review.Enabled,
+		PromptFilterReviewAPIKey:            promptFilterCfg.Review.APIKey,
+		PromptFilterReviewBaseURL:           promptFilterCfg.Review.BaseURL,
+		PromptFilterReviewModel:             promptFilterCfg.Review.Model,
+		PromptFilterReviewTimeoutSeconds:    promptFilterCfg.Review.TimeoutSeconds,
+		PromptFilterReviewFailClosed:        promptFilterCfg.Review.FailClosed,
+		ClientCompatMode:                    runtimeCfg.ClientCompatMode,
+		CodexMinCLIVersion:                  runtimeCfg.CodexMinCLIVersion,
+		CodexUserAgentConfig:                runtimeCfg.CodexUserAgentConfig,
+		UsageLogMode:                        usageLogMode,
+		UsageLogBatchSize:                   usageLogBatchSize,
+		UsageLogFlushIntervalSeconds:        usageLogFlushIntervalSeconds,
+		StreamFlushPolicy:                   runtimeCfg.StreamFlushPolicy,
+		StreamFlushIntervalMS:               runtimeCfg.StreamFlushIntervalMS,
+		FirstTokenMode:                      runtimeCfg.FirstTokenMode,
+		FirstTokenTimeoutSeconds:            runtimeCfg.FirstTokenTimeoutSec,
+		BillingTierPolicy:                   runtimeCfg.BillingTierPolicy,
+		ShowFullUsageNumbers:                showFullUsageNumbers,
+		PublicKeyUsagePageEnabled:           publicKeyUsagePageEnabled,
+		PublicImageStudioPageEnabled:        publicImageStudioPageEnabled,
+		PublicAccountPortalPageEnabled:      publicAccountPortalPageEnabled,
+		ImageStorageConfig:                  imgConfigJSON,
+		BackgroundConfig:                    encodeBackgroundConfig(bgCfg),
+		GrokConfig:                          encodeGrokConfig(h.store.GetGrokAffinityMode(), h.store.GrokProbeEnabled(), h.store.GrokProbeIntervalMinutes(), h.store.GrokMaxRateLimitRetries(), auth.ConfiguredGrokOAuthClientID()),
+		AutoPause5hThreshold:                h.store.GetGlobalAutoPause5hThreshold(),
+		AutoPause7dThreshold:                h.store.GetGlobalAutoPause7dThreshold(),
+		AutoPause5hGuardBandPercent:         h.store.GetAutoPause5hGuardBandPercent(),
+		AutoPause5hGuardConcurrency:         h.store.GetAutoPause5hGuardConcurrency(),
+		SmartPacingEnabled:                  h.store.GetSmartPacingEnabled(),
+		SmartPacingMinConcurrency:           h.store.GetSmartPacingMinConcurrency(),
+		SmartPacingWindows:                  h.store.GetSmartPacingWindows(),
+		IgnoreUsageLimitStatus:              h.store.IgnoreUsageLimitStatus(),
+		ModelPricingOverrides:               modelPricingOverrides,
+		ModelPricingSyncURL:                 modelPricingSyncURL,
+	})
+	if err != nil {
+		log.Printf("无法持久化保存设置: %v", err)
+		if responseCacheUpdateRequested {
+			writeError(c, http.StatusInternalServerError, "保存响应缓存设置前无法持久化系统设置")
+			return
+		}
+		if promptFilterChanged {
+			writeError(c, http.StatusInternalServerError, "保存 Prompt 检查设置失败，设置未生效")
+			return
+		}
+		if autoResetCreditsChanged {
+			runtimeCfg = effectiveRuntimeCfg
+			writeError(c, http.StatusInternalServerError, "保存自动消耗设置失败，设置未生效")
+			return
+		}
+	} else {
+		if promptFilterChanged {
+			if req.PromptFilterCustomPatterns == nil {
+				// The database preserved this field atomically because the request did
+				// not edit rules. Reload the committed value so a different replica's
+				// just-published rule is not temporarily replaced in this Store by the
+				// older snapshot used to edit unrelated Prompt settings.
+				if persisted, readErr := h.db.GetSystemSettings(c.Request.Context()); readErr == nil && persisted != nil {
+					if patterns, parseErr := promptfilter.ParseCustomPatterns(persisted.PromptFilterCustomPatterns); parseErr == nil {
+						promptFilterCfg.CustomPatterns = patterns
+					} else {
+						log.Printf("无法解析数据库中的 Prompt 自定义规则，保留当前运行时规则: %v", parseErr)
+						promptFilterCfg.CustomPatterns = h.store.GetPromptFilterConfig().CustomPatterns
+					}
+				} else {
+					log.Printf("无法重新读取 Prompt 自定义规则，保留当前运行时规则: %v", readErr)
+					promptFilterCfg.CustomPatterns = h.store.GetPromptFilterConfig().CustomPatterns
+				}
+			}
+			if err := h.store.SetPromptFilterConfigWithAdvancedRaw(promptFilterCfg, promptFilterAdvancedRaw); err != nil {
+				// The document was validated before persistence, so reaching this
+				// branch indicates an internal invariant violation. Keep the last
+				// valid runtime state rather than publishing a partial update.
+				log.Printf("无法发布 Prompt 检查运行时配置: %v", err)
+				writeError(c, http.StatusInternalServerError, "Prompt 检查设置已保存，但运行时配置更新失败")
+				return
+			}
+			log.Printf("设置已更新: prompt_filter enabled=%t mode=%s threshold=%d", promptFilterCfg.Enabled, promptFilterCfg.Mode, promptFilterCfg.Threshold)
+		}
+		if autoResetCreditsChanged {
+			runtimeCfg = proxy.UpdateRuntimeSettings(func(current proxy.RuntimeSettings) proxy.RuntimeSettings {
+				runtimeCfg.CodexSyncedCLIVersion = current.CodexSyncedCLIVersion
+				return runtimeCfg
+			})
+			h.triggerAutoResetCreditsScan()
+		}
+	}
+
+	if responseCacheUpdateRequested {
+		committed, updateErr := cacheSettingsStore.UpdateResponseCacheSettings(
+			c.Request.Context(),
+			responseCacheUpdate,
+		)
+		if updateErr != nil {
+			if errors.Is(updateErr, database.ErrInvalidResponseCacheSettings) {
+				writeError(c, http.StatusBadRequest, updateErr.Error())
+			} else {
+				writeError(c, http.StatusInternalServerError, "保存响应缓存设置失败："+updateErr.Error())
+			}
+			return
+		}
+		responseCacheSettings = committed
+		proxy.ApplyResponseCacheSettings(committed)
+	} else {
+		latest, readErr := cacheSettingsStore.GetResponseCacheSettings(c.Request.Context())
+		if readErr != nil {
+			writeError(c, http.StatusInternalServerError, "读取响应缓存设置失败："+readErr.Error())
+			return
+		}
+		responseCacheSettings = latest
+	}
+
+	if h.store.GetAutoCleanUnauthorized() || h.store.GetAutoCleanRateLimited() || h.store.GetAutoCleanError() {
+		h.store.TriggerAutoCleanupAsync()
+	}
+
+	adminSecretForDisplay := currentAdminSecret
+	adminAuthSource := func() string {
+		_, source := h.resolveAdminSecret(c.Request.Context())
+		return source
+	}()
+	if adminAuthSource == "env" {
+		adminSecretForDisplay = ""
+	}
+
+	c.JSON(http.StatusOK, settingsResponse{
+		SiteName:                            siteName,
+		SiteLogo:                            siteLogo,
+		BackgroundImage:                     bgCfg.Image,
+		BackgroundOpacity:                   bgCfg.Opacity,
+		BackgroundBlur:                      bgCfg.Blur,
+		BackgroundGlassOpacity:              bgCfg.GlassOpacity,
+		BackgroundGlassBlur:                 bgCfg.GlassBlur,
+		MaxConcurrency:                      h.store.GetMaxConcurrency(),
+		GlobalRPM:                           h.rateLimiter.GetRPM(),
+		TestModel:                           h.store.GetTestModel(),
+		TestContent:                         h.store.GetTestContent(),
+		TestConcurrency:                     h.store.GetTestConcurrency(),
+		ResponseCacheLocalMaxBytes:          responseCacheSettings.LocalMaxBytes,
+		ResponseCacheLocalMaxEntryBytes:     responseCacheSettings.LocalMaxEntryBytes,
+		ResponseCacheReconstructMaxBytes:    responseCacheSettings.ReconstructMaxBytes,
+		ResponseCacheConfigGeneration:       responseCacheSettings.Generation,
+		BackgroundRefreshIntervalMinutes:    h.store.GetBackgroundRefreshIntervalMinutes(),
+		UsageProbeMaxAgeMinutes:             h.store.GetUsageProbeMaxAgeMinutes(),
+		UsageProbeConcurrency:               h.store.GetUsageProbeConcurrency(),
+		UsageProbeResponsesFallbackEnabled:  h.store.UsageProbeResponsesFallbackEnabled(),
+		RecoveryProbeIntervalMinutes:        h.store.GetRecoveryProbeIntervalMinutes(),
+		LazyMode:                            h.store.GetLazyMode(),
+		ProxyURL:                            h.store.GetProxyURL(),
+		PgMaxConns:                          h.pgMaxConns,
+		RedisPoolSize:                       h.redisPoolSize,
+		AutoCleanUnauthorized:               h.store.GetAutoCleanUnauthorized(),
+		AutoCleanRateLimited:                h.store.GetAutoCleanRateLimited(),
+		AdminSecret:                         adminSecretForDisplay,
+		AdminAuthSource:                     adminAuthSource,
+		AutoCleanFullUsage:                  h.store.GetAutoCleanFullUsage(),
+		AutoCleanError:                      h.store.GetAutoCleanError(),
+		AutoCleanExpired:                    h.store.GetAutoCleanExpired(),
+		AutoResetCreditsEnabled:             runtimeCfg.AutoResetCreditsEnabled,
+		AutoResetCreditsBeforeExpiryMin:     runtimeCfg.AutoResetCreditsBeforeExpiryMin,
+		ProxyPoolEnabled:                    h.store.GetProxyPoolEnabled(),
+		FastSchedulerEnabled:                h.store.FastSchedulerEnabled(),
+		CodexForceWebsocket:                 h.store.CodexForceWebsocket(),
+		CodexWSWeakNetworkMode:              runtimeCfg.CodexWSWeakNetworkMode,
+		CodexWSKeepaliveEnabled:             h.store.CodexWSKeepaliveEnabled(),
+		CodexWSKeepaliveIntervalSec:         h.store.CodexWSKeepaliveIntervalSec(),
+		CodexWSHideUpstreamErrors:           h.store.CodexWSHideUpstreamErrors(),
+		CodexWSSilentRetryEnabled:           h.store.CodexWSSilentRetryEnabled(),
+		CodexWSSilentMaxRetries:             h.store.CodexWSSilentMaxRetries(),
+		CodexWSSizeRouterEnabled:            h.store.CodexWSSizeRouterEnabled(),
+		CodexWSBusyAcquireMaxWaitSec:        h.store.CodexWSBusyAcquireMaxWaitSec(),
+		CodexWSBusyOverflowEnabled:          h.store.CodexWSBusyOverflowEnabled(),
+		CodexWSBusyPatienceSec:              h.store.CodexWSBusyPatienceSec(),
+		OverflowAutoCompactEnabled:          h.store.OverflowAutoCompactEnabled(),
+		CodexPreflightSSEPassthroughEnabled: h.store.CodexPreflightSSEPassthroughEnabled(),
+		FirstTokenExcludesWsAcquire:         h.store.FirstTokenExcludesWsAcquire(),
+		CodexContinueThinkingEnabled:        h.store.CodexContinueThinkingEnabled(),
+		CodexContinueMaxRounds:              h.store.CodexContinueMaxRounds(),
+		UTLSShutdownTimeoutMinutes:          utlsShutdownTimeoutMinutes,
+		CodexCLIVersionSyncEnabled:          h.store.CodexCLIVersionSyncEnabled(),
+		CodexCLIVersionSyncIntervalHours:    h.store.CodexCLIVersionSyncIntervalHours(),
+		CodexSyncedCLIVersion:               proxy.CurrentRuntimeSettings().CodexSyncedCLIVersion,
+		SchedulerMode:                       h.store.GetSchedulerMode(),
+		AffinityMode:                        h.store.GetAffinityMode(),
+		GrokAffinityMode:                    h.store.GetGrokAffinityMode(),
+		GrokProbeEnabled:                    h.store.GrokProbeEnabled(),
+		GrokProbeIntervalMinutes:            h.store.GrokProbeIntervalMinutes(),
+		GrokMaxRateLimitRetries:             h.store.GrokMaxRateLimitRetries(),
+		MaxRetries:                          h.store.GetMaxRetries(),
+		MaxRateLimitRetries:                 h.store.GetMaxRateLimitRetries(),
+		RetryIntervalMS:                     h.store.GetRetryIntervalMS(),
+		TransportRetryPolicy:                h.store.GetTransportRetryPolicy(),
+		AllowRemoteMigration:                h.store.GetAllowRemoteMigration() && adminAuthSource != "disabled",
+		DatabaseDriver:                      h.databaseDriver,
+		DatabaseLabel:                       h.databaseLabel,
+		CacheDriver:                         h.cacheDriver,
+		CacheLabel:                          h.cacheLabel,
+		ExpiredCleaned:                      expiredCleaned,
+		ModelMapping:                        h.store.GetModelMapping(),
+		CodexModelMapping:                   h.store.GetCodexModelMapping(),
+		PayloadRules:                        h.store.GetPayloadRules(),
+		ReasoningEffortModels:               h.store.GetReasoningEffortModels(),
+		ResinURL:                            resinURL,
+		ResinPlatformName:                   resinPlatformName,
+		PromptFilterEnabled:                 promptFilterCfg.Enabled,
+		PromptFilterMode:                    promptFilterCfg.Mode,
+		PromptFilterThreshold:               promptFilterCfg.Threshold,
+		PromptFilterStrictThreshold:         promptFilterCfg.StrictThreshold,
+		PromptFilterStrictTerminalEnabled:   promptFilterCfg.StrictTerminalEnabled,
+		PromptFilterAdvancedConfig:          promptFilterAdvancedRaw,
+		PromptFilterLogMatches:              promptFilterCfg.LogMatches,
+		PromptFilterMaxTextLength:           promptFilterCfg.MaxTextLength,
+		PromptFilterSensitiveWords:          promptFilterCfg.SensitiveWords,
+		PromptFilterCustomPatterns:          promptfilter.MarshalCustomPatterns(promptFilterCfg.CustomPatterns),
+		PromptFilterPatternQuarantines:      promptFilterPatternQuarantines,
+		PromptFilterDisabledPatterns:        promptfilter.MarshalDisabledPatterns(promptFilterCfg.DisabledPatterns),
+		PromptFilterReviewEnabled:           promptFilterCfg.Review.Enabled,
+		PromptFilterReviewAPIKeyConfigured:  promptFilterCfg.Review.APIKey != "",
+		PromptFilterReviewAPIKeyCount:       len(promptFilterCfg.Review.APIKeyList()),
+		PromptFilterReviewBaseURL:           promptFilterCfg.Review.BaseURL,
+		PromptFilterReviewModel:             promptFilterCfg.Review.Model,
+		PromptFilterReviewTimeoutSeconds:    promptFilterCfg.Review.TimeoutSeconds,
+		PromptFilterReviewFailClosed:        promptFilterCfg.Review.FailClosed,
+		ClientCompatMode:                    runtimeCfg.ClientCompatMode,
+		CodexMinCLIVersion:                  runtimeCfg.CodexMinCLIVersion,
+		CodexUserAgentConfig:                runtimeCfg.CodexUserAgentConfig,
+		UsageLogMode:                        usageLogMode,
+		UsageLogBatchSize:                   usageLogBatchSize,
+		UsageLogFlushIntervalSeconds:        usageLogFlushIntervalSeconds,
+		StreamFlushPolicy:                   runtimeCfg.StreamFlushPolicy,
+		StreamFlushIntervalMS:               runtimeCfg.StreamFlushIntervalMS,
+		FirstTokenMode:                      runtimeCfg.FirstTokenMode,
+		FirstTokenTimeoutSeconds:            runtimeCfg.FirstTokenTimeoutSec,
+		BillingTierPolicy:                   runtimeCfg.BillingTierPolicy,
+		ShowFullUsageNumbers:                showFullUsageNumbers,
+		ImageStorageBackend:                 imgCfg.Backend,
+		ImageS3Endpoint:                     imgCfg.Endpoint,
+		ImageS3Region:                       imgCfg.Region,
+		ImageS3Bucket:                       imgCfg.Bucket,
+		ImageS3AccessKey:                    imgCfg.AccessKey,
+		ImageS3SecretKey:                    imgCfg.SecretKey,
+		ImageS3Prefix:                       strings.TrimSuffix(imgCfg.Prefix, "/"),
+		ImageS3ForcePathStyle:               imgCfg.ForcePathStyle,
+		AutoPause5hThreshold:                h.store.GetGlobalAutoPause5hThreshold(),
+		AutoPause7dThreshold:                h.store.GetGlobalAutoPause7dThreshold(),
+		AutoPause5hGuardBandPercent:         h.store.GetAutoPause5hGuardBandPercent(),
+		AutoPause5hGuardConcurrency:         h.store.GetAutoPause5hGuardConcurrency(),
+		SmartPacingEnabled:                  h.store.GetSmartPacingEnabled(),
+		SmartPacingMinConcurrency:           h.store.GetSmartPacingMinConcurrency(),
+		SmartPacingWindows:                  h.store.GetSmartPacingWindows(),
+		IgnoreUsageLimitStatus:              h.store.IgnoreUsageLimitStatus(),
+	})
+}
+
+type testImageStorageReq struct {
+	Endpoint       string `json:"endpoint"`
+	Region         string `json:"region"`
+	Bucket         string `json:"bucket"`
+	AccessKey      string `json:"access_key"`
+	SecretKey      string `json:"secret_key"`
+	Prefix         string `json:"prefix"`
+	ForcePathStyle bool   `json:"force_path_style"`
+}
+
+// TestImageStorageConnection 用提交的字段临时构造一次 S3Backend，调用 HeadBucket 验证可达性。
+// 不修改任何持久化状态，便于"保存前先点测试连接"。
+func (h *Handler) TestImageStorageConnection(c *gin.Context) {
+	var req testImageStorageReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	cfg := imagestore.Config{
+		Backend:        imagestore.BackendS3,
+		Endpoint:       req.Endpoint,
+		Region:         req.Region,
+		Bucket:         req.Bucket,
+		AccessKey:      req.AccessKey,
+		SecretKey:      req.SecretKey,
+		Prefix:         req.Prefix,
+		ForcePathStyle: req.ForcePathStyle,
+	}.Normalize()
+	if err := cfg.Validate(); err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	backend, err := imagestore.NewS3Backend(cfg)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+	defer cancel()
+	if err := backend.HeadBucket(ctx); err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true, "bucket": cfg.Bucket})
+}
+
+// ==================== 导出 & 迁移 ====================
+
+type cpaExportEntry struct {
+	Type                  string `json:"type"`
+	Email                 string `json:"email"`
+	PlanType              string `json:"plan_type,omitempty"`
+	Codex7DUsedPercent    string `json:"codex_7d_used_percent,omitempty"`
+	Codex7DResetAt        string `json:"codex_7d_reset_at,omitempty"`
+	Codex5HUsedPercent    string `json:"codex_5h_used_percent,omitempty"`
+	Codex5HResetAt        string `json:"codex_5h_reset_at,omitempty"`
+	Codex5HUsageUpdatedAt string `json:"codex_5h_usage_updated_at,omitempty"`
+	CodexUsageUpdatedAt   string `json:"codex_usage_updated_at,omitempty"`
+	Expired               string `json:"expired"`
+	IDToken               string `json:"id_token"`
+	AccountID             string `json:"account_id"`
+	AccessToken           string `json:"access_token"`
+	LastRefresh           string `json:"last_refresh"`
+	RefreshToken          string `json:"refresh_token"`
+}
+
+type accountAuthJSONTokens struct {
+	IDToken      string `json:"id_token"`
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token"`
+	AccountID    string `json:"account_id"`
+}
+
+type accountAuthJSON struct {
+	AuthMode     string                `json:"auth_mode"`
+	OpenAIAPIKey *string               `json:"OPENAI_API_KEY"`
+	Tokens       accountAuthJSONTokens `json:"tokens"`
+	LastRefresh  string                `json:"last_refresh"`
+}
+
+// GetAccountAuthJSON 生成单账号可用于 Codex CLI 的 auth.json。
+func (h *Handler) GetAccountAuthJSON(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "无效的账号 ID")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	row, err := h.db.GetAccountByID(ctx, id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(c, http.StatusNotFound, "账号不存在")
+			return
+		}
+		writeError(c, http.StatusInternalServerError, "查询账号失败: "+err.Error())
+		return
+	}
+
+	refreshToken := row.GetCredential("refresh_token")
+	accessToken := row.GetCredential("access_token")
+	idToken := row.GetCredential("id_token")
+	accountID := row.GetCredential("account_id")
+	if refreshToken == "" {
+		writeError(c, http.StatusBadRequest, "该账号没有 refresh_token，无法生成 auth.json")
+		return
+	}
+	if accessToken == "" || idToken == "" {
+		writeError(c, http.StatusBadRequest, "账号缺少 access_token 或 id_token，请先刷新账号后再生成 auth.json")
+		return
+	}
+	if accountID == "" {
+		if info := auth.ParseIDToken(idToken); info != nil {
+			accountID = info.ChatGPTAccountID
+		}
+	}
+	if accountID == "" {
+		if info := auth.ParseAccessToken(accessToken); info != nil {
+			accountID = info.ChatGPTAccountID
+		}
+	}
+	if accountID == "" {
+		writeError(c, http.StatusBadRequest, "账号缺少 account_id，请先刷新账号后再生成 auth.json")
+		return
+	}
+
+	c.Header("Content-Disposition", `attachment; filename="auth.json"`)
+	c.JSON(http.StatusOK, accountAuthJSON{
+		AuthMode:     "chatgpt",
+		OpenAIAPIKey: nil,
+		Tokens: accountAuthJSONTokens{
+			IDToken:      idToken,
+			AccessToken:  accessToken,
+			RefreshToken: refreshToken,
+			AccountID:    accountID,
+		},
+		LastRefresh: row.UpdatedAt.UTC().Format(time.RFC3339Nano),
+	})
+}
+
+// accountRowToCPAExportEntry 将数据库账号行转为 CPA 导出条目；无凭证时返回 false。
+func accountRowToCPAExportEntry(row *database.AccountRow) (cpaExportEntry, bool) {
+	if row == nil {
+		return cpaExportEntry{}, false
+	}
+	rt := row.GetCredential("refresh_token")
+	at := row.GetCredential("access_token")
+	// AT-only accounts (没有 refresh_token,只靠 access_token,常用于规避
+	// add-phone 的 Plus 号) 也需要可导出与可迁移。仅当两个凭证都缺失才跳过。
+	if rt == "" && at == "" {
+		return cpaExportEntry{}, false
+	}
+	// account_id 在凭据中存储为 chatgpt_account_id（新字段）或 account_id（历史字段）
+	accountID := row.GetCredential("chatgpt_account_id")
+	if accountID == "" {
+		accountID = row.GetCredential("account_id")
+	}
+	return cpaExportEntry{
+		Type:                  "codex",
+		Email:                 row.GetCredential("email"),
+		PlanType:              row.GetCredential("plan_type"),
+		Codex7DUsedPercent:    row.GetCredential("codex_7d_used_percent"),
+		Codex7DResetAt:        row.GetCredential("codex_7d_reset_at"),
+		Codex5HUsedPercent:    row.GetCredential("codex_5h_used_percent"),
+		Codex5HResetAt:        row.GetCredential("codex_5h_reset_at"),
+		Codex5HUsageUpdatedAt: row.GetCredential("codex_5h_usage_updated_at"),
+		CodexUsageUpdatedAt:   row.GetCredential("codex_usage_updated_at"),
+		Expired:               row.GetCredential("expires_at"),
+		IDToken:               row.GetCredential("id_token"),
+		AccountID:             accountID,
+		AccessToken:           at,
+		LastRefresh:           row.UpdatedAt.Format(time.RFC3339),
+		RefreshToken:          rt,
+	}, true
+}
+
+func parseExportIDSet(idsParam string) map[int64]bool {
+	idsParam = strings.TrimSpace(idsParam)
+	if idsParam == "" {
+		return nil
+	}
+	idSet := make(map[int64]bool)
+	for _, s := range strings.Split(idsParam, ",") {
+		if id, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64); err == nil {
+			idSet[id] = true
+		}
+	}
+	if len(idSet) == 0 {
+		return nil
+	}
+	return idSet
+}
+
+// ExportAccounts 导出账号（CPA JSON 格式）
+func (h *Handler) ExportAccounts(c *gin.Context) {
+	filter := c.DefaultQuery("filter", "healthy")
+	idsParam := c.Query("ids")
+	remote := c.Query("remote")
+
+	// 远程调用需检查 allow_remote_migration
+	if remote == "true" {
+		if !h.hasConfiguredAdminSecret(c.Request.Context()) {
+			writeError(c, http.StatusForbidden, "请先设置管理密钥，再启用远程迁移")
+			return
+		}
+		if !h.store.GetAllowRemoteMigration() {
+			writeError(c, http.StatusForbidden, "远程迁移未启用，请在系统设置中开启")
+			return
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+	defer cancel()
+
+	rows, err := h.db.ListActive(ctx)
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, "查询账号失败: "+err.Error())
+		return
+	}
+
+	idSet := parseExportIDSet(idsParam)
+
+	// 构建运行时状态映射（用于健康过滤）
+	runtimeMap := make(map[int64]*auth.Account)
+	if filter == "healthy" {
+		for _, acc := range h.store.Accounts() {
+			runtimeMap[acc.DBID] = acc
+		}
+	}
+
+	entries := make([]any, 0, len(rows))
+	for _, row := range rows {
+		if idSet != nil && !idSet[row.ID] {
+			continue
+		}
+		if filter == "healthy" {
+			acc, ok := runtimeMap[row.ID]
+			if !ok || acc.RuntimeStatus() != "active" {
+				continue
+			}
+		}
+		entry, ok := accountRowToExportEntry(row)
+		if !ok {
+			continue
+		}
+		entries = append(entries, entry)
+	}
+
+	c.JSON(http.StatusOK, entries)
+}
+
+// ExportRecycleBinAccounts 导出回收站账号（CPA JSON 格式）。
+// GET /api/admin/accounts/recycle-bin/export?ids=1,2,3
+// ids 可选：不传则导出回收站全部；传了则只导出指定 ID（须在回收站中）。
+func (h *Handler) ExportRecycleBinAccounts(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
+	defer cancel()
+
+	rows, err := h.db.ListDeleted(ctx)
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, "查询回收站失败: "+err.Error())
+		return
+	}
+
+	idSet := parseExportIDSet(c.Query("ids"))
+	entries := make([]any, 0, len(rows))
+	for _, row := range rows {
+		if idSet != nil && !idSet[row.ID] {
+			continue
+		}
+		entry, ok := accountRowToExportEntry(row)
+		if !ok {
+			continue
+		}
+		entries = append(entries, entry)
+	}
+	c.JSON(http.StatusOK, entries)
+}
+
+type migrateReq struct {
+	URL      string `json:"url"`
+	AdminKey string `json:"admin_key"`
+}
+
+// MigrateAccounts 从远程 codex2api 实例迁移健康账号（SSE 流式进度）
+func (h *Handler) MigrateAccounts(c *gin.Context) {
+	if !h.hasConfiguredAdminSecret(c.Request.Context()) {
+		writeError(c, http.StatusForbidden, "请先设置管理密钥，再使用远程迁移")
+		return
+	}
+
+	var req migrateReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if req.URL == "" || req.AdminKey == "" {
+		writeError(c, http.StatusBadRequest, "url 和 admin_key 是必填字段")
+		return
+	}
+	parsedURL, err := url.Parse(strings.TrimSpace(req.URL))
+	if err != nil || parsedURL.Host == "" || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") {
+		writeError(c, http.StatusBadRequest, "url 必须是完整的 http/https 地址")
+		return
+	}
+
+	remoteURL := strings.TrimRight(parsedURL.String(), "/")
+	exportURL := remoteURL + "/api/admin/accounts/export?filter=healthy&remote=true"
+
+	fetchCtx, fetchCancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer fetchCancel()
+
+	httpReq, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, exportURL, nil)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "构建请求失败: "+err.Error())
+		return
+	}
+	httpReq.Header.Set("X-Admin-Key", req.AdminKey)
+
+	resp, err := (&http.Client{Timeout: 60 * time.Second}).Do(httpReq)
+	if err != nil {
+		writeError(c, http.StatusBadGateway, "连接远程实例失败: "+err.Error())
+		return
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		writeError(c, http.StatusBadGateway, fmt.Sprintf("远程实例返回错误 (%d): %s", resp.StatusCode, string(body)))
+		return
+	}
+
+	var remoteAccounts []cpaExportEntry
+	if err := json.NewDecoder(resp.Body).Decode(&remoteAccounts); err != nil {
+		writeError(c, http.StatusBadGateway, "解析远程数据失败: "+err.Error())
+		return
+	}
+
+	if len(remoteAccounts) == 0 {
+		c.JSON(http.StatusOK, gin.H{"message": "远程实例没有可迁移的健康账号", "total": 0, "imported": 0, "duplicate": 0, "failed": 0})
+		return
+	}
+
+	// 转换为 importToken 格式，复用 importAccountsCommon (原生支持 AT-only 混合导入)
+	var tokens []importToken
+	for _, entry := range remoteAccounts {
+		rt := strings.TrimSpace(entry.RefreshToken)
+		at := strings.TrimSpace(entry.AccessToken)
+		// 至少需要一种凭证;两者都为空表示账号根本没有可用凭证。
+		if rt == "" && at == "" {
+			continue
+		}
+		name := entry.Email
+		if name == "" {
+			name = "migrate"
+		}
+		tokens = append(tokens, importToken{
+			refreshToken:          rt,
+			accessToken:           at,
+			name:                  name,
+			email:                 strings.TrimSpace(entry.Email),
+			idToken:               strings.TrimSpace(entry.IDToken),
+			accountID:             strings.TrimSpace(entry.AccountID),
+			planType:              strings.TrimSpace(entry.PlanType),
+			expiresAt:             strings.TrimSpace(entry.Expired),
+			codex7DUsedPercent:    strings.TrimSpace(entry.Codex7DUsedPercent),
+			codex7DResetAt:        strings.TrimSpace(entry.Codex7DResetAt),
+			codex5HUsedPercent:    strings.TrimSpace(entry.Codex5HUsedPercent),
+			codex5HResetAt:        strings.TrimSpace(entry.Codex5HResetAt),
+			codex5HUsageUpdatedAt: strings.TrimSpace(entry.Codex5HUsageUpdatedAt),
+			codexUsageUpdatedAt:   strings.TrimSpace(entry.CodexUsageUpdatedAt),
+		})
+	}
+
+	log.Printf("远程迁移: 从 %s 拉取到 %d 个账号，开始导入", remoteURL, len(tokens))
+	h.importAccountsCommon(c, tokens, "", false)
+}
+
+// ==================== Models ====================
+
+// ListModels 返回支持的模型列表（供前端设置页使用）
+func (h *Handler) ListModels(c *gin.Context) {
+	catalog, _ := proxy.ListModelCatalog(c.Request.Context(), h.db)
+	catalog.GrokModels = h.grokChannelModels()
+	c.JSON(http.StatusOK, catalog)
+}
+
+// grokChannelModels 聚合全部 Grok 账号声明的模型（去重、排序），
+// 供前端在 Key 渠道选 grok 时把模型下拉切成 Grok 选项。
+func (h *Handler) grokChannelModels() []string {
+	if h == nil || h.store == nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var models []string
+	for _, account := range h.store.Accounts() {
+		for _, model := range account.GrokModels() {
+			model = strings.TrimSpace(model)
+			key := strings.ToLower(model)
+			if key == "" {
+				continue
+			}
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			models = append(models, model)
+		}
+	}
+	sort.Strings(models)
+	return models
+}
+
+// SyncModels 从官方 Codex 模型页同步模型注册表。
+func (h *Handler) SyncModels(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
+	defer cancel()
+
+	proxyURL := ""
+	if h.store != nil {
+		proxyURL = h.store.GetProxyURL()
+	}
+	result, err := proxy.SyncOfficialCodexModels(ctx, h.db, proxyURL)
+	if err != nil {
+		writeError(c, http.StatusBadGateway, err.Error())
+		return
+	}
+	c.JSON(http.StatusOK, result)
+}
+
+// SyncCodexCLIVersion 从 openai/codex releases 拉取最新稳定版本，
+// 抬升出站 UA / manifest 的模拟版本（绝不降级），供设置页「立即同步」按钮调用。
+func (h *Handler) SyncCodexCLIVersion(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 20*time.Second)
+	defer cancel()
+
+	proxyURL := ""
+	if h.store != nil {
+		proxyURL = h.store.GetProxyURL()
+	}
+	result, err := proxy.SyncCodexCLIVersion(ctx, h.db, proxyURL)
+	if err != nil {
+		writeError(c, http.StatusBadGateway, err.Error())
+		return
+	}
+	c.JSON(http.StatusOK, result)
+}
+
+// ==================== 账号趋势 ====================
+
+// GetAccountEventTrend 获取账号增删趋势聚合数据
+func (h *Handler) GetAccountEventTrend(c *gin.Context) {
+	startStr := c.Query("start")
+	endStr := c.Query("end")
+	if startStr == "" || endStr == "" {
+		writeError(c, http.StatusBadRequest, "start 和 end 参数为必填")
+		return
+	}
+
+	start, err := time.Parse(time.RFC3339, startStr)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "start 时间格式无效（需 RFC3339）")
+		return
+	}
+	end, err := time.Parse(time.RFC3339, endStr)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "end 时间格式无效（需 RFC3339）")
+		return
+	}
+
+	bucketMinutes := 60
+	if bStr := c.Query("bucket_minutes"); bStr != "" {
+		if b, err := strconv.Atoi(bStr); err == nil && b > 0 {
+			bucketMinutes = b
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+	defer cancel()
+
+	trend, err := h.db.GetAccountEventTrend(ctx, start, end, bucketMinutes)
+	if err != nil {
+		writeInternalError(c, err)
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"trend": trend})
+}
+
+// ==================== 清理 ====================
+
+// CleanBanned 清理封禁（unauthorized）账号
+func (h *Handler) CleanBanned(c *gin.Context) {
+	h.cleanByStatus(c, "unauthorized")
+}
+
+// CleanRateLimited 一键清理所有限流账号（含 premium 5h、free 7d、usage_exhausted）
+func (h *Handler) CleanRateLimited(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
+	defer cancel()
+
+	cleaned := h.store.CleanRateLimitedManual(ctx)
+
+	c.JSON(http.StatusOK, gin.H{"message": fmt.Sprintf("已清理 %d 个账号", cleaned), "cleaned": cleaned})
+}
+
+// CleanError 清理错误（error）账号
+func (h *Handler) CleanError(c *gin.Context) {
+	h.cleanByStatus(c, "error")
+}
+
+// CleanGrokBanned 清理封禁（unauthorized）的 Grok 账号
+func (h *Handler) CleanGrokBanned(c *gin.Context) {
+	h.cleanGrokByStatus(c, "unauthorized")
+}
+
+// CleanGrokError 清理错误（error）的 Grok 账号
+func (h *Handler) CleanGrokError(c *gin.Context) {
+	h.cleanGrokByStatus(c, "error")
+}
+
+// cleanGrokByStatus 按运行时状态清理 Grok 账号，不影响其它平台
+func (h *Handler) cleanGrokByStatus(c *gin.Context, targetStatus string) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
+	defer cancel()
+
+	cleaned := h.store.CleanGrokByRuntimeStatus(ctx, targetStatus)
+
+	c.JSON(http.StatusOK, gin.H{"message": fmt.Sprintf("已清理 %d 个账号", cleaned), "cleaned": cleaned})
+}
+
+// cleanByStatus 按运行时状态清理账号
+func (h *Handler) cleanByStatus(c *gin.Context, targetStatus string) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
+	defer cancel()
+
+	cleaned := h.store.CleanByRuntimeStatus(ctx, targetStatus)
+
+	c.JSON(http.StatusOK, gin.H{"message": fmt.Sprintf("已清理 %d 个账号", cleaned), "cleaned": cleaned})
+}
+
+// ==================== Proxies ====================
+
+func normalizeManagedProxyURL(raw string) (string, error) {
+	normalized := strings.TrimSpace(raw)
+	if err := security.ValidateProxyURL(normalized); err != nil {
+		return "", err
+	}
+	if _, err := security.ParseProxyURL(normalized); err != nil {
+		return "", err
+	}
+	return normalized, nil
+}
+
+// ListProxies 获取代理列表
+func (h *Handler) ListProxies(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	proxies, err := h.db.ListProxies(ctx)
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, "获取代理列表失败")
+		return
+	}
+	if proxies == nil {
+		proxies = []*database.ProxyRow{}
+	}
+	// 绑定数服务端聚合;失败不阻断列表(前端把 0 当"无绑定"展示)。
+	if boundCounts, err := h.db.CountAccountsByProxyURL(ctx); err == nil {
+		for _, p := range proxies {
+			p.BoundCount = boundCounts[strings.TrimSpace(p.URL)]
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{"proxies": proxies})
+}
+
+// AddProxies 添加代理（支持批量）
+func (h *Handler) AddProxies(c *gin.Context) {
+	var req struct {
+		URLs  []string `json:"urls"`
+		URL   string   `json:"url"`
+		Label string   `json:"label"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+
+	// 合并单条和批量
+	urls := req.URLs
+	if req.URL != "" {
+		urls = append(urls, req.URL)
+	}
+	if len(urls) == 0 {
+		writeError(c, http.StatusBadRequest, "请提供至少一个代理 URL")
+		return
+	}
+
+	// 过滤空行
+	cleaned := make([]string, 0, len(urls))
+	for _, u := range urls {
+		if strings.TrimSpace(u) != "" {
+			normalizedURL, err := normalizeManagedProxyURL(u)
+			if err != nil {
+				writeError(c, http.StatusBadRequest, "无效的代理 URL: "+err.Error())
+				return
+			}
+			cleaned = append(cleaned, normalizedURL)
+		}
+	}
+	if len(cleaned) == 0 {
+		writeError(c, http.StatusBadRequest, "请提供至少一个有效的代理 URL")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+	defer cancel()
+
+	inserted, err := h.db.InsertProxies(ctx, cleaned, req.Label)
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, "添加代理失败: "+err.Error())
+		return
+	}
+
+	if err := h.store.ReloadProxyPool(); err != nil {
+		log.Printf("代理已添加，但代理池刷新失败: %v", err)
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message":  fmt.Sprintf("成功添加 %d 个代理", inserted),
+		"inserted": inserted,
+		"total":    len(cleaned),
+	})
+}
+
+// DeleteProxy 删除单个代理
+func (h *Handler) DeleteProxy(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "无效的代理 ID")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	if err := h.db.DeleteProxy(ctx, id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(c, http.StatusNotFound, "代理不存在")
+			return
+		}
+		writeError(c, http.StatusInternalServerError, "删除代理失败")
+		return
+	}
+
+	if err := h.store.ReloadProxyPool(); err != nil {
+		log.Printf("代理已删除，但代理池刷新失败: %v", err)
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "代理已删除"})
+}
+
+// UpdateProxy 更新代理（启用/禁用/改标签）
+func (h *Handler) UpdateProxy(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "无效的代理 ID")
+		return
+	}
+
+	var req struct {
+		URL     *string `json:"url"`
+		Label   *string `json:"label"`
+		Enabled *bool   `json:"enabled"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if req.URL != nil {
+		normalizedURL, err := normalizeManagedProxyURL(*req.URL)
+		if err != nil {
+			writeError(c, http.StatusBadRequest, "无效的代理 URL: "+err.Error())
+			return
+		}
+		req.URL = &normalizedURL
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	if err := h.db.UpdateProxy(ctx, id, req.URL, req.Label, req.Enabled); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(c, http.StatusNotFound, "代理不存在")
+			return
+		}
+		writeError(c, http.StatusInternalServerError, "更新代理失败")
+		return
+	}
+
+	if err := h.store.ReloadProxyPool(); err != nil {
+		log.Printf("代理已更新，但代理池刷新失败: %v", err)
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "代理已更新"})
+}
+
+// BatchDeleteProxies 批量删除代理
+func (h *Handler) BatchDeleteProxies(c *gin.Context) {
+	var req struct {
+		IDs []int64 `json:"ids"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || len(req.IDs) == 0 {
+		writeError(c, http.StatusBadRequest, "请提供要删除的代理 ID 列表")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+	defer cancel()
+
+	deleted, err := h.db.DeleteProxies(ctx, req.IDs)
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, "批量删除失败")
+		return
+	}
+
+	_ = h.store.ReloadProxyPool()
+	c.JSON(http.StatusOK, gin.H{"message": fmt.Sprintf("已删除 %d 个代理", deleted), "deleted": deleted})
+}
+
+// CleanErrorProxies 一键清理测试错误的代理，并解绑引用这些代理的账号。
+func (h *Handler) CleanErrorProxies(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
+	defer cancel()
+
+	result, err := h.db.CleanErrorProxies(ctx)
+	if err != nil {
+		log.Printf("清理错误代理失败: %v", err)
+		writeError(c, http.StatusInternalServerError, "清理错误代理失败")
+		return
+	}
+
+	if h.store != nil {
+		for _, accountID := range result.UnboundAccountIDs {
+			h.store.ClearAccountProxyURLIfMatches(accountID, result.DeletedProxyURLs)
+		}
+		h.removeProxyURLsFromRuntime(result.DeletedProxyURLs)
+	}
+	if err := h.reloadProxyPool(); err != nil {
+		log.Printf("错误代理已清理，但代理池刷新失败: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"error":   "错误代理已清理，但代理池刷新失败",
+			"cleaned": result.Deleted,
+			"unbound": result.Unbound,
+		})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message": fmt.Sprintf("已清理 %d 个错误代理并解绑 %d 个账号", result.Deleted, result.Unbound),
+		"cleaned": result.Deleted,
+		"unbound": result.Unbound,
+	})
+}
+
+func (h *Handler) persistProxyTestResult(ctx context.Context, id int64, expectedURL, status, ip, location string, latencyMs int) error {
+	if id <= 0 {
+		return nil
+	}
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	if err := h.db.UpdateProxyTestResult(saveCtx, id, expectedURL, status, ip, location, latencyMs); err != nil {
+		return err
+	}
+	if status == database.ProxyTestStatusError {
+		h.removeProxyURLsFromRuntime([]string{expectedURL})
+	}
+	if err := h.reloadProxyPool(); err != nil {
+		return fmt.Errorf("代理测试状态已保存，但代理池刷新失败: %w", err)
+	}
+	return nil
+}
+
+func respondProxyTestSaveError(c *gin.Context, err error, probeMessage string) {
+	if errors.Is(err, database.ErrProxyTestTargetChanged) {
+		c.JSON(http.StatusConflict, gin.H{"error": "代理在测试期间已被修改，请重新测试"})
+		return
+	}
+	if strings.TrimSpace(probeMessage) == "" {
+		probeMessage = "代理测试已完成"
+	}
+	log.Printf("同步代理测试结果失败: probe_error=%q err=%v", probeMessage, err)
+	c.JSON(http.StatusInternalServerError, gin.H{
+		"error": fmt.Sprintf("%s；保存测试结果或刷新代理池失败: %v", probeMessage, err),
+	})
+}
+
+// TestProxy 测试代理连通性与出口 IP 位置
+func (h *Handler) TestProxy(c *gin.Context) {
+	var req struct {
+		URL  string `json:"url"`
+		ID   int64  `json:"id"`
+		Lang string `json:"lang"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, "请提供代理 URL")
+		return
+	}
+	proxyURL := strings.TrimSpace(req.URL)
+	if proxyURL == "" {
+		writeError(c, http.StatusBadRequest, "请提供代理 URL")
+		return
+	}
+	expectedURL := proxyURL
+	if req.ID > 0 {
+		row, err := h.db.GetProxy(c.Request.Context(), req.ID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				writeError(c, http.StatusNotFound, "代理不存在")
+				return
+			}
+			writeError(c, http.StatusInternalServerError, "获取代理信息失败")
+			return
+		}
+		storedURL := row.URL
+		if strings.TrimSpace(storedURL) != proxyURL {
+			c.JSON(http.StatusConflict, gin.H{"error": "代理已被修改，请刷新后重新测试"})
+			return
+		}
+		expectedURL = storedURL
+		proxyURL = strings.TrimSpace(storedURL)
+	}
+
+	result := h.runProxyProbe(c.Request.Context(), proxyURL, req.Lang)
+	if result.Conclusive {
+		status := database.ProxyTestStatusError
+		if result.Success {
+			status = database.ProxyTestStatusSuccess
+		}
+		if err := h.persistProxyTestResult(
+			c.Request.Context(),
+			req.ID,
+			expectedURL,
+			status,
+			result.IP,
+			result.Location,
+			result.LatencyMs,
+		); err != nil {
+			respondProxyTestSaveError(c, err, result.Error)
+			return
+		}
+	}
+	c.JSON(http.StatusOK, result)
+}
